@@ -8,7 +8,6 @@ Plasma Profiler is independent of PlasmaEngine2: it has its own codebase, releas
 
 | Folder | What |
 |---|---|
-| `Spec/PPRF.md` | the PPRF wire protocol and `.plprof` capture format (version 2, the version PlasmaEngine2 sends) |
 | `Code/SDK` | client SDK: `plasma_profiler.h` + `plasma_profiler.c`, C99, no dependencies, MIT licensed |
 | `Code/Capture` | `pprf` C++20 library: codec, capture model, statistics, digest, diff, Chrome trace and CSV export |
 | `Code/Tools/PlasmaProfilerCli` | `plasmaprof`, the headless capture tool |

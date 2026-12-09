@@ -9,3 +9,7 @@ build/
 *.user
 compile_commands.json
 *.plprof
+
+# Kept locally, not in the repository
+Mockup/
+Spec/
