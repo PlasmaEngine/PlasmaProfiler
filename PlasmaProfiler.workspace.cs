@@ -11,5 +11,6 @@ public class PlasmaProfilerWorkspace : WorkspaceRules
         TargetNames.Add("PlasmaProfilerCli");
         TargetNames.Add("SdkSample");
         TargetNames.Add("CaptureTest");
+        TargetNames.Add("PlasmaProfilerViewer");
     }
 }
