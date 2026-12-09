@@ -1,0 +1,3 @@
+[submodule "External/PlasmaUI"]
+	path = External/PlasmaUI
+	url = https://github.com/PlasmaEngine/PlasmaUI.git
