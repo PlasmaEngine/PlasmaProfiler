@@ -14,7 +14,7 @@ jobs:
   windows:
     name: Windows x64 (Development)
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 90
     defaults:
       run:
         shell: pwsh
@@ -23,6 +23,25 @@ jobs:
       - name: Checkout PlasmaProfiler
         uses: actions/checkout@v4
         with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # The viewer is built on PlasmaUI, a private submodule. It is checked out at the commit this repository pins;
+      # PLASMABUILD_TOKEN needs read access to it as well as to PlasmaBuild.
+      - name: Read the pinned PlasmaUI commit
+        id: plasmaui
+        run: |
+          $sha = git rev-parse HEAD:External/PlasmaUI
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+
+      - name: Checkout PlasmaUI
+        uses: actions/checkout@v4
+        with:
+          repository: PlasmaEngine/PlasmaUI
+          ref: ${{ steps.plasmaui.outputs.sha }}
+          token: ${{ secrets.PLASMABUILD_TOKEN }}
+          path: External/PlasmaUI
           fetch-depth: 1
           persist-credentials: false
 
@@ -53,7 +72,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Path Output/CI -Force | Out-Null
           $failed = @()
-          foreach ($name in 'PlasmaProfilerCli', 'SdkSample', 'CaptureTest')
+          foreach ($name in 'PlasmaProfilerCli', 'SdkSample', 'CaptureTest', 'PlasmaProfilerViewer')
           {
             Write-Host "::group::Build $name"
             plasmabuild build $name -c Development --no-color 2>&1 | Tee-Object -FilePath "Output/CI/build-$name.log"
@@ -85,6 +104,16 @@ jobs:
           {
             .\plasmaprof.exe @command
             if ($LASTEXITCODE -ne 0) { Write-Host "::error title=plasmaprof failed::$($command -join ' ')"; exit 1 }
+          }
+
+      # The viewer draws one frame of the capture the sample just wrote, without a window. DX12 falls back to WARP here.
+      - name: Smoke test viewer
+        working-directory: Binaries/Windows_Development
+        run: |
+          foreach ($arguments in @(@('SdkSample.plprof'), @('--demo', '--page', '9', '--compare-demo')))
+          {
+            .\PlasmaProfiler.exe @arguments --snapshot '../../Output/CI/viewer.bmp'
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error title=Viewer failed::$($arguments -join ' ')"; exit 1 }
           }
 
       - name: Upload logs
