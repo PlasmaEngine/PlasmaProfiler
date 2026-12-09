@@ -1,0 +1,6 @@
+Binaries/
+Intermediate/
+build/
+.vs/
+*.user
+*.plprof
