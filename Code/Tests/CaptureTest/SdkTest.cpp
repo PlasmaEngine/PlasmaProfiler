@@ -1,0 +1,322 @@
+#include "TestMain.h"
+
+#include <plasma_profiler.h>
+#include <pprf/Analysis.h>
+#include <pprf/Capture.h>
+
+#include <chrono>
+#include <filesystem>
+#include <thread>
+
+#if defined(_WIN32)
+#  define WIN32_LEAN_AND_MEAN
+#  define NOMINMAX
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <unistd.h>
+#endif
+
+using namespace pprf;
+
+namespace
+{
+  void Spin(std::chrono::microseconds duration)
+  {
+    const auto end = std::chrono::steady_clock::now() + duration;
+    while (std::chrono::steady_clock::now() < end)
+    {
+    }
+  }
+
+  /// One frame: Frame > (Update > Physics), Render, plus a worker scope and a counter.
+  void ProfileFrame(int frame)
+  {
+    PLP_FRAME();
+    PLP_SCOPE("Frame");
+
+    {
+      PLP_SCOPE("Update");
+      PLP_SCOPE_BEGIN("Physics");
+      Spin(std::chrono::microseconds(300));
+      PLP_SCOPE_END();
+    }
+
+    {
+      PLP_SCOPE("Render");
+      Spin(std::chrono::microseconds(200));
+    }
+
+    PLP_COUNTER("Frame Number", frame);
+  }
+
+  std::filesystem::path TempCapture(const char* name)
+  {
+    return std::filesystem::temp_directory_path() / name;
+  }
+
+  const ScopeStats* Find(const std::vector<ScopeStats>& stats, const char* name)
+  {
+    for (const ScopeStats& s : stats)
+    {
+      if (s.name == name)
+        return &s;
+    }
+    return nullptr;
+  }
+} // namespace
+
+TEST(SdkWritesCaptureFile)
+{
+  const std::filesystem::path path = TempCapture("plasma_profiler_sdk_test.plprof");
+  std::filesystem::remove(path);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.app_name = "SdkTest";
+  config.listen_port = 0;
+  const std::string pathString = path.string();
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  std::thread worker([] {
+    PLP_THREAD_NAME("Worker 0", PLP_THREAD_WORKER);
+    for (int i = 0; i < 20; ++i)
+    {
+      PLP_SCOPE("Job");
+      Spin(std::chrono::microseconds(100));
+    }
+  });
+
+  const int frames = 30;
+  for (int i = 0; i < frames; ++i)
+  {
+    ProfileFrame(i);
+
+    if (i == 10)
+      PLP_MARKER(PLP_MARKER_SCENE, "Level loaded");
+  }
+
+  worker.join();
+
+  plp_stats stats;
+  plp_get_stats(&stats);
+  plp_shutdown();
+
+  CHECK(stats.scopes_sent > 0);
+  CHECK_EQ(stats.scopes_overflow, 0u);
+
+  std::string error;
+  const std::optional<Capture> capture = Capture::Load(path, &error);
+  CHECK(capture.has_value());
+  if (!capture)
+  {
+    std::printf("  %s\n", error.c_str());
+    return;
+  }
+
+  CHECK_EQ(capture->GetHello().appName, "SdkTest");
+  CHECK(capture->HasGoodbye());
+
+  // frame 1 starts at plp_init, then one frame per PLP_FRAME; shutdown sends the pending and the current frame
+  CHECK_EQ(capture->GetFrames().size(), static_cast<std::size_t>(frames + 1));
+
+  CHECK_EQ(capture->GetThreads().size(), 2u);
+  bool namedWorker = false;
+  for (const ThreadEntry& t : capture->GetThreads())
+    namedWorker |= capture->GetString(t.nameId) == "Worker 0" && t.kind == ThreadKind::Worker;
+  CHECK(namedWorker);
+
+  const std::vector<ScopeStats> scopes = AggregateScopes(*capture);
+  const ScopeStats* frame = Find(scopes, "Frame");
+  const ScopeStats* update = Find(scopes, "Update");
+  const ScopeStats* physics = Find(scopes, "Physics");
+  const ScopeStats* job = Find(scopes, "Job");
+  CHECK(frame && update && physics && job);
+  if (!frame || !update || !physics || !job)
+    return;
+
+  CHECK_EQ(frame->calls, static_cast<std::uint64_t>(frames));
+  CHECK_EQ(physics->calls, static_cast<std::uint64_t>(frames));
+  CHECK_EQ(job->calls, 20u);
+  CHECK(physics->totalMs >= frames * 0.3);
+  CHECK(update->totalMs >= physics->totalMs);
+  CHECK(update->selfMs < update->totalMs); // Physics is nested inside Update
+  CHECK(frame->selfMs < frame->totalMs);
+
+  // nesting depths of the first frame with scopes
+  for (const FrameRecord& f : capture->GetFrames())
+  {
+    for (const ScopesPacket& p : f.threadScopes)
+    {
+      for (const Scope& s : p.scopes)
+      {
+        const std::string_view name = capture->GetString(s.nameId);
+        if (name == "Frame")
+          CHECK_EQ(s.depth, 0);
+        if (name == "Update" || name == "Render")
+          CHECK_EQ(s.depth, 1);
+        if (name == "Physics")
+          CHECK_EQ(s.depth, 2);
+      }
+    }
+  }
+
+  CHECK_EQ(capture->GetMarkers().size(), 1u);
+  if (!capture->GetMarkers().empty())
+  {
+    CHECK_EQ(capture->GetString(capture->GetMarkers()[0].textId), "Level loaded");
+    CHECK(capture->GetMarkers()[0].category == MarkerCategory::Scene);
+  }
+
+  // loop iteration i runs in frame i + 2 (frame 1 is the time between plp_init and the first PLP_FRAME)
+  const FrameRecord* f7 = capture->FindFrame(7);
+  CHECK(f7 != nullptr && f7->counters.size() == 1 && f7->counters[0].value == 5.0);
+
+  std::filesystem::remove(path);
+}
+
+TEST(SdkStraddlingScopes)
+{
+  const std::filesystem::path path = TempCapture("plasma_profiler_straddle_test.plprof");
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  const std::string pathString = path.string();
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  // "Long" spans three frame boundaries; it is sent with the frame it ends in, clipped and flagged Straddle
+  PLP_SCOPE_BEGIN("Long");
+  for (int i = 0; i < 4; ++i)
+  {
+    PLP_FRAME();
+    Spin(std::chrono::microseconds(200));
+  }
+  PLP_SCOPE_END();
+  PLP_FRAME();
+  PLP_FRAME();
+  plp_shutdown();
+
+  const std::optional<Capture> capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (!capture)
+    return;
+
+  int found = 0;
+  for (const FrameRecord& f : capture->GetFrames())
+  {
+    for (const ScopesPacket& p : f.threadScopes)
+    {
+      for (const Scope& s : p.scopes)
+      {
+        if (capture->GetString(s.nameId) != "Long")
+          continue;
+
+        ++found;
+        CHECK(s.flags & ScopeFlags::Straddle);
+        CHECK_EQ(s.beginDeltaUs, 0u);
+        CHECK(f.frame.flags & FrameFlags::Straddle);
+      }
+    }
+  }
+  CHECK_EQ(found, 1);
+
+  std::filesystem::remove(path);
+}
+
+TEST(SdkStreamsLiveOverTcp)
+{
+  const std::uint16_t port = 18086;
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.app_name = "LiveTest";
+  config.listen_port = port;
+  CHECK_EQ(plp_init(&config), 0);
+
+#if defined(_WIN32)
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+  using Socket = SOCKET;
+  const Socket invalid = INVALID_SOCKET;
+#else
+  using Socket = int;
+  const Socket invalid = -1;
+#endif
+
+  Socket s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  CHECK(s != invalid);
+
+  // recv gives up after 2 s so a stalled stream fails the test instead of hanging it
+#if defined(_WIN32)
+  const DWORD timeoutMs = 2000;
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutMs), sizeof(timeoutMs));
+#else
+  timeval timeout = {2, 0};
+  setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+
+  sockaddr_in address = {};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(port);
+  inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+  CHECK(connect(s, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+
+  // wait until the server thread accepted the connection
+  for (int i = 0; i < 200 && !plp_is_connected(); ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  CHECK(plp_is_connected());
+
+  // a Bookmark control packet from the viewer becomes a marker
+  {
+    std::vector<std::uint8_t> control;
+    Writer w(control);
+    w.Write(Bookmark{"From viewer", MarkerCategory::User});
+    send(s, reinterpret_cast<const char*>(control.data()), static_cast<int>(control.size()), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+
+  for (int i = 0; i < 20; ++i)
+  {
+    ProfileFrame(i);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+
+  Capture capture;
+  bool ok = true;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (capture.GetFrames().size() < 15 && std::chrono::steady_clock::now() < deadline)
+  {
+    char buffer[65536];
+    const int received = static_cast<int>(recv(s, buffer, sizeof(buffer), 0));
+    if (received <= 0)
+      break;
+
+    ok &= capture.Feed(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(buffer), static_cast<std::size_t>(received))).Ok();
+  }
+
+#if defined(_WIN32)
+  closesocket(s);
+  WSACleanup();
+#else
+  close(s);
+#endif
+
+  plp_shutdown();
+
+  CHECK(ok);
+  CHECK(capture.HasHello());
+  CHECK_EQ(capture.GetHello().appName, "LiveTest");
+  CHECK(capture.GetFrames().size() >= 15);
+  CHECK(Find(AggregateScopes(capture), "Physics") != nullptr);
+
+  bool bookmark = false;
+  for (const Marker& m : capture.GetMarkers())
+    bookmark |= capture.GetString(m.textId) == "From viewer";
+  CHECK(bookmark);
+}

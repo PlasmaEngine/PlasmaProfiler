@@ -1,0 +1,20 @@
+using PlasmaBuild.Core.Configuration;
+using PlasmaBuild.Core.Rules;
+
+// PPRF codec, the in-memory capture model and analysis (digest, diff, exports). Standard C++20 only.
+
+public class PlasmaProfilerCaptureModule : ModuleRules
+{
+    public PlasmaProfilerCaptureModule(BuildContext context) : base(context)
+    {
+        Type = ModuleType.Runtime;
+        GeneratedOutputType = ModuleOutputType.StaticLibrary;
+        ExportsSymbols = false;
+        SourceDirectory = PlasmaProfilerRules.ModuleDirectory(context);
+        PCHUsage = PCHUsage.NoPCHs;
+
+        PublicIncludePaths.Add("include");
+
+        PlasmaProfilerRules.ApplyCommonSettings(this);
+    }
+}

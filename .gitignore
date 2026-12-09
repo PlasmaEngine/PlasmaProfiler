@@ -1,6 +1,11 @@
 Binaries/
 Intermediate/
+Output/
+Workspace/
 build/
 .vs/
+.vscode/
+.idea/
 *.user
+compile_commands.json
 *.plprof

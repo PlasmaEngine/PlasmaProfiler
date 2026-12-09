@@ -1,0 +1,15 @@
+using PlasmaBuild.Core.Configuration;
+using PlasmaBuild.Core.Rules;
+
+public class PlasmaProfilerWorkspace : WorkspaceRules
+{
+    public PlasmaProfilerWorkspace(BuildContext context) : base(context)
+    {
+        // Client SDK and capture library, the command-line tool, the SDK sample and the tests.
+        TargetNames.Add("PlasmaProfilerSdk");
+        TargetNames.Add("PlasmaProfilerCapture");
+        TargetNames.Add("PlasmaProfilerCli");
+        TargetNames.Add("SdkSample");
+        TargetNames.Add("CaptureTest");
+    }
+}
