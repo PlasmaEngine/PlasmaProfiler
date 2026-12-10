@@ -20,7 +20,7 @@ public class PlasmaProfilerViewerModule : ModuleRules
         PublicIncludePaths.Add("..");
 
         PrivateDependencies.Add("PlasmaProfilerCaptureModule");
-        PrivateDependencies.Add("FoundationModule");
+        PrivateDependencies.Add("UiBaseModule");
         PrivateDependencies.Add("UiCoreModule");
         PrivateDependencies.Add("UiWidgetsModule");
         PrivateDependencies.Add("UiBackendDX12Module");
