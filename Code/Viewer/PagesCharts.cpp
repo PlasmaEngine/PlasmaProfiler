@@ -17,9 +17,9 @@ namespace ppv
     constexpr float kPlotTop = 34.0f;
     const float kNaN = std::numeric_limits<float>::quiet_NaN();
 
-    plStringView SV(std::string_view s)
+    plUiStringView SV(std::string_view s)
     {
-      return plStringView(s.data(), static_cast<plUInt32>(s.size()));
+      return plUiStringView(s.data(), static_cast<std::uint32_t>(s.size()));
     }
 
     double NiceStep(double minimum)
@@ -56,7 +56,7 @@ namespace ppv
 
   // ------------------------------------------------------------------------------------------------ plot
 
-  plInt64 ViewerApp::DrawPlot(plUiId id, const plRectFloat& rect, std::string_view title, const std::vector<PlotSeries>& series, std::size_t first, std::size_t count, std::string_view unit, bool bFromZero)
+  std::int64_t ViewerApp::DrawPlot(plUiId id, const plUiRect& rect, std::string_view title, const std::vector<PlotSeries>& series, std::size_t first, std::size_t count, std::string_view unit, bool bFromZero)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
@@ -64,9 +64,9 @@ namespace ppv
     const plUiInputState& input = m_Ui.GetInput();
 
     b.AddRect(rect, T.m_Surface, plUiTheme::Slant(6.0f));
-    Text(plRectFloat(rect.x + 12.0f, rect.y + 6.0f, rect.width * 0.5f, 18.0f), title, 12.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    Text(plUiRect(rect.x + 12.0f, rect.y + 6.0f, rect.width * 0.5f, 18.0f), title, 12.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
 
-    const plRectFloat plot(rect.x + kPlotLeft, rect.y + kPlotTop, rect.width - kPlotLeft - kPlotRight, rect.height - kPlotTop - 10.0f);
+    const plUiRect plot(rect.x + kPlotLeft, rect.y + kPlotTop, rect.width - kPlotLeft - kPlotRight, rect.height - kPlotTop - 10.0f);
     if (count == 0 || plot.height < 12.0f || plot.width < 20.0f)
       return -1;
 
@@ -107,9 +107,9 @@ namespace ppv
 
     for (double v = lo; v <= hi + step * 0.01; v += step)
     {
-      const float y = plMath::Round(yOf(v));
-      b.AddRect(plRectFloat(plot.x, y, plot.width, 1.0f), T.m_Line);
-      Mono(plRectFloat(rect.x + 4.0f, y - 8.0f, 56.0f, 16.0f), FmtValue(v, unit), 10.5f, T.m_TextFaint, plUiTextHAlign::Right);
+      const float y = plUiMath::Round(yOf(v));
+      b.AddRect(plUiRect(plot.x, y, plot.width, 1.0f), T.m_Line);
+      Mono(plUiRect(rect.x + 4.0f, y - 8.0f, 56.0f, 16.0f), FmtValue(v, unit), 10.5f, T.m_TextFaint, plUiTextHAlign::Right);
     }
 
     b.PushClip(plot);
@@ -117,14 +117,14 @@ namespace ppv
     {
       const float x0 = xOf(static_cast<double>(s.selFirst));
       const float x1 = std::max(xOf(static_cast<double>(s.selLast + 1)), x0 + 2.0f);
-      b.AddRect(plRectFloat(x0, plot.y, x1 - x0, plot.height), plUiTheme::Mix(T.m_Surface, T.m_Accent, 0.2f));
-      b.AddRect(plRectFloat(x0 - 1.0f, plot.y, 1.0f, plot.height), T.m_Accent);
+      b.AddRect(plUiRect(x0, plot.y, x1 - x0, plot.height), plUiTheme::Mix(T.m_Surface, T.m_Accent, 0.2f));
+      b.AddRect(plUiRect(x0 - 1.0f, plot.y, 1.0f, plot.height), T.m_Accent);
     }
 
     const std::size_t columns = std::max<std::size_t>(2, static_cast<std::size_t>(plot.width));
     // Applications may report a value on some frames only. Runs of frames with a value are solid; across frames
     // without one the line carries on dashed and dimmer, so it neither breaks up nor pretends to have data there.
-    std::vector<plVec2> points;
+    std::vector<plUiVec2> points;
     for (const PlotSeries& ps : series)
     {
       points.clear();
@@ -132,16 +132,16 @@ namespace ppv
       const auto flush = [&]()
       {
         if (points.size() > 1)
-          b.AddPolyline(plArrayPtr<const plVec2>(points.data(), static_cast<plUInt32>(points.size())), ps.color, 1.5f);
+          b.AddPolyline(plUiSpan<const plUiVec2>(points.data(), static_cast<std::uint32_t>(points.size())), ps.color, 1.5f);
         else if (points.size() == 1)
-          b.AddRect(plRectFloat(points[0].x - 1.5f, points[0].y - 1.5f, 3.0f, 3.0f), ps.color, 1.5f); // a lone value
+          b.AddRect(plUiRect(points[0].x - 1.5f, points[0].y - 1.5f, 3.0f, 3.0f), ps.color, 1.5f); // a lone value
         points.clear();
       };
       const std::size_t n = std::min(ps.values.size(), count);
       const std::size_t drawn = std::min(n, columns);
       bool gap = false;
       bool haveLast = false;
-      plVec2 last;
+      plUiVec2 last;
       for (std::size_t c = 0; c < drawn; ++c)
       {
         const std::size_t i0 = c * n / drawn;
@@ -157,12 +157,12 @@ namespace ppv
           gap = true;
           continue;
         }
-        const plVec2 point(xOf(static_cast<double>(first) + (static_cast<double>(i0) + 0.5)), yOf(v));
+        const plUiVec2 point(xOf(static_cast<double>(first) + (static_cast<double>(i0) + 0.5)), yOf(v));
         if (gap && haveLast)
         {
           flush();
-          const plVec2 bridge[] = {last, point};
-          b.AddDashedPolyline(plMakeArrayPtr(bridge), bridgeColor, 1.0f, 3.0f, 3.0f);
+          const plUiVec2 bridge[] = {last, point};
+          b.AddDashedPolyline(std::span(bridge), bridgeColor, 1.0f, 3.0f, 3.0f);
         }
         gap = false;
         points.push_back(point);
@@ -183,9 +183,9 @@ namespace ppv
       const std::string text = (series.size() > 1 ? ps.label + " " : std::string()) + (std::isnan(v) ? std::string("-") : FmtValue(v, unit));
       const float tw = TextWidth(text, 12.0f);
       lx -= tw;
-      Text(plRectFloat(lx, rect.y + 6.0f, tw + 2.0f, 18.0f), text, 12.0f, T.m_TextDim);
+      Text(plUiRect(lx, rect.y + 6.0f, tw + 2.0f, 18.0f), text, 12.0f, T.m_TextDim);
       lx -= 12.0f;
-      b.AddRect(plRectFloat(lx, rect.y + 12.0f, 7.0f, 7.0f), ps.color, 2.0f);
+      b.AddRect(plUiRect(lx, rect.y + 12.0f, 7.0f, 7.0f), ps.color, 2.0f);
       lx -= 14.0f;
     }
 
@@ -203,7 +203,7 @@ namespace ppv
     if (!hovered && !held)
       return -1;
 
-    b.AddRect(plRectFloat(xOf(static_cast<double>(mouseSlot) + 0.5), plot.y, 1.0f, plot.height), Color(255, 255, 255, 70));
+    b.AddRect(plUiRect(xOf(static_cast<double>(mouseSlot) + 0.5), plot.y, 1.0f, plot.height), Color(255, 255, 255, 70));
     std::string values;
     for (const PlotSeries& ps : series)
     {
@@ -215,12 +215,12 @@ namespace ppv
       values += (series.size() > 1 ? ps.label + " " : std::string()) + FmtValue(ps.values[at], unit);
     }
     HoverCard(title, values.empty() ? std::string("no value") : values, "Frame " + FmtCount(s.Frames()[mouseSlot].frame.frameIndex));
-    return static_cast<plInt64>(mouseSlot);
+    return static_cast<std::int64_t>(mouseSlot);
   }
 
   // ------------------------------------------------------------------------------------------------ Counters
 
-  void ViewerApp::DrawCountersPage(const plRectFloat& rect)
+  void ViewerApp::DrawCountersPage(const plUiRect& rect)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
@@ -259,8 +259,8 @@ namespace ppv
     plUiTextEditOptions search;
     search.m_bSearch = true;
     search.m_sPlaceholder = "Filter counters";
-    plUiTextEdit::Draw(m_Ui, m_Ui.GetId("CountersFilter"), plRectFloat(lx, y, lw, 28.0f), m_CountersFilter, search);
-    const std::string_view filter(m_CountersFilter.m_sText.GetData(), m_CountersFilter.m_sText.GetElementCount());
+    plUiTextEdit::Draw(m_Ui, m_Ui.GetId("CountersFilter"), plUiRect(lx, y, lw, 28.0f), m_CountersFilter, search);
+    const std::string_view filter(m_CountersFilter.m_sText.c_str(), m_CountersFilter.m_sText.size());
     y += 38.0f;
 
     std::vector<std::uint32_t> listed;
@@ -273,14 +273,14 @@ namespace ppv
     std::size_t shownCount = 0;
     for (const std::uint32_t id : listed)
       shownCount += m_CountersHidden.count(id) == 0 ? 1 : 0;
-    Text(plRectFloat(lx, y, lw, 20.0f), FmtCount(shownCount) + " of " + FmtCount(listed.size()) + (filter.empty() ? " shown" : " matching shown"), 11.5f, T.m_TextFaint);
+    Text(plUiRect(lx, y, lw, 20.0f), FmtCount(shownCount) + " of " + FmtCount(listed.size()) + (filter.empty() ? " shown" : " matching shown"), 11.5f, T.m_TextFaint);
     {
       float right = lx + lw;
       const auto link = [&](const char* label, bool bShow)
       {
         const float w = TextWidth(label, 12.0f) + 4.0f;
         right -= w;
-        const plRectFloat r(right, y, w, 20.0f);
+        const plUiRect r(right, y, w, 20.0f);
         bool hovered = false;
         const bool clicked = m_Ui.ButtonBehavior(m_Ui.GetId(label), r, &hovered);
         Text(r, label, 12.0f, hovered ? T.m_Accent : T.m_TextDim, plUiTextHAlign::Center, plUiFontSlot::SemiBold);
@@ -301,7 +301,7 @@ namespace ppv
     }
     y += 26.0f;
 
-    const plRectFloat listRect(rect.x, y, listW - 1.0f, rect.y + rect.height - y - 6.0f);
+    const plUiRect listRect(rect.x, y, listW - 1.0f, rect.y + rect.height - y - 6.0f);
     constexpr float kRowH = 28.0f;
     const float listContentH = static_cast<float>(listed.size()) * kRowH;
     const float listY = m_Ui.BeginScrollArea(m_Ui.GetId("CountersList"), listRect, listContentH, m_fCountersListScroll, false);
@@ -309,7 +309,7 @@ namespace ppv
     for (std::size_t i = 0; i < listed.size(); ++i)
     {
       const std::uint32_t id = listed[i];
-      const plRectFloat row(rect.x + 4.0f, listY + static_cast<float>(i) * kRowH, listW - 9.0f, kRowH);
+      const plUiRect row(rect.x + 4.0f, listY + static_cast<float>(i) * kRowH, listW - 9.0f, kRowH);
       if (row.y + row.height < listRect.y || row.y > listRect.y + listRect.height)
         continue;
 
@@ -334,11 +334,11 @@ namespace ppv
       if (hovered)
         b.AddRect(row, T.m_Raised, 4.0f);
 
-      const plRectFloat box(row.x + 8.0f, row.y + 5.0f, 18.0f, 18.0f);
+      const plUiRect box(row.x + 8.0f, row.y + 5.0f, 18.0f, 18.0f);
       if (shown)
       {
         b.AddRect(box, T.m_Accent, 4.0f);
-        b.AddPath(plUiIcons::kCheck, plRectFloat(box.x + 3.0f, box.y + 3.0f, 12.0f, 12.0f), T.m_OnAccent);
+        b.AddPath(plUiIcons::kCheck, plUiRect(box.x + 3.0f, box.y + 3.0f, 12.0f, 12.0f), T.m_OnAccent);
       }
       else
         b.AddRectOutline(box, T.m_LineStrong, 1.0f, 4.0f);
@@ -346,17 +346,17 @@ namespace ppv
       const float valueW = std::min(TextWidth(value, 11.5f, plUiFontSlot::Mono) + 4.0f, 96.0f);
       const float nameX = box.x + 28.0f;
       const float nameW = row.x + row.width - 8.0f - valueW - 8.0f - nameX;
-      plStringBuilder name;
+      plUiString name;
       const std::string_view full = s.Name(id);
       m_Ui.ElideText(plUiFontSlot::Body, SV(full), 13.0f, nameW, name);
-      m_Ui.Label(plUiFontSlot::Body, plRectFloat(nameX, row.y, nameW, row.height), name, 13.0f, shown ? T.m_Text : T.m_TextDim);
-      Mono(plRectFloat(row.x + row.width - 8.0f - valueW, row.y, valueW, row.height), value, 11.5f, shown ? T.m_TextDim : T.m_TextFaint, plUiTextHAlign::Right);
-      if (hovered && name.GetElementCount() != full.size())
+      m_Ui.Label(plUiFontSlot::Body, plUiRect(nameX, row.y, nameW, row.height), name, 13.0f, shown ? T.m_Text : T.m_TextDim);
+      Mono(plUiRect(row.x + row.width - 8.0f - valueW, row.y, valueW, row.height), value, 11.5f, shown ? T.m_TextDim : T.m_TextFaint, plUiTextHAlign::Right);
+      if (hovered && name.size() != full.size())
         m_Ui.Tooltip(m_Ui.GetId(0x3C800000ull + id), SV(full));
     }
     m_Ui.EndScrollArea(listRect, listContentH, m_fCountersListScroll);
     if (listed.empty())
-      Text(plRectFloat(lx, listRect.y + 8.0f, lw, 20.0f), "No counter matches.", 12.5f, T.m_TextDim);
+      Text(plUiRect(lx, listRect.y + 8.0f, lw, 20.0f), "No counter matches.", 12.5f, T.m_TextDim);
     m_Ui.VLine(rect.x + listW, rect.y + 10.0f, rect.height - 20.0f, T.m_Line);
 
     // ================================ the charts' own frame window: zoom and scroll without touching the ribbon
@@ -407,7 +407,7 @@ namespace ppv
       float room = cw - rangeW - 16.0f;
       for (int i = 0; i < 5; ++i)
       {
-        const float w = plMath::Ceil(TextWidth(labels[i], 13.0f)) + 24.0f + 8.0f;
+        const float w = plUiMath::Ceil(TextWidth(labels[i], 13.0f)) + 24.0f + 8.0f;
         fits[i] = w <= room;
         if (fits[i])
           room -= w;
@@ -431,7 +431,7 @@ namespace ppv
         zoomAround(m_dCountersStart + m_dCountersView * 0.5, 1.0 / 1.6);
       m_Ui.Tooltip(m_Ui.GetId("+"), "Zoom in. Ctrl+wheel over a chart zooms around the mouse.");
 
-      Text(plRectFloat(cx, y, rangeW + 4.0f, 28.0f), range, 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+      Text(plUiRect(cx, y, rangeW + 4.0f, 28.0f), range, 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
       // the share of frames and the hint give way first when the toolbar is narrow
       const float noteX = cx + rangeW + 10.0f;
       const float noteRoom = right - noteX - 8.0f;
@@ -439,13 +439,13 @@ namespace ppv
       const std::string withHint = share + " \xC2\xB7 Ctrl+wheel zooms, Shift+wheel scrolls";
       const std::string& note = TextWidth(withHint, 12.0f) <= noteRoom ? withHint : share;
       if (TextWidth(note, 12.0f) <= noteRoom)
-        Text(plRectFloat(noteX, y, noteRoom, 28.0f), note, 12.0f, T.m_TextFaint);
+        Text(plUiRect(noteX, y, noteRoom, 28.0f), note, 12.0f, T.m_TextFaint);
     }
     y += 36.0f;
 
     // --- navigator: the whole capture, the window as a handle to drag ---
     {
-      const plRectFloat nav(cx + kPlotLeft, y, cw - kPlotLeft - kPlotRight, 22.0f);
+      const plUiRect nav(cx + kPlotLeft, y, cw - kPlotLeft - kPlotRight, 22.0f);
       b.AddRect(nav, T.m_Surface, 3.0f);
       const auto xOf = [&](double slot) { return nav.x + static_cast<float>(slot / total) * nav.width; };
 
@@ -460,23 +460,23 @@ namespace ppv
         for (std::size_t f = a; f < e && f < n; ++f)
           ms = std::max(ms, s.FrameMs(f));
         const float h = std::min(1.0f, static_cast<float>(ms / (budget * 2.0))) * (nav.height - 4.0f);
-        b.AddRect(plRectFloat(nav.x + static_cast<float>(c) * 2.0f, nav.y + nav.height - 2.0f - h, 1.5f, h), ms > budget ? plUiTheme::Mix(T.m_Surface, T.m_Error, 0.7f) : Color(82, 82, 90, 255));
+        b.AddRect(plUiRect(nav.x + static_cast<float>(c) * 2.0f, nav.y + nav.height - 2.0f - h, 1.5f, h), ms > budget ? plUiTheme::Mix(T.m_Surface, T.m_Error, 0.7f) : Color(82, 82, 90, 255));
       }
       if (s.selLast >= s.selFirst)
       {
         const float sx = xOf(static_cast<double>(s.selFirst));
-        b.AddRect(plRectFloat(sx, nav.y, std::max(xOf(static_cast<double>(s.selLast + 1)) - sx, 2.0f), nav.height), plUiTheme::Mix(T.m_Surface, T.m_Accent, 0.45f));
+        b.AddRect(plUiRect(sx, nav.y, std::max(xOf(static_cast<double>(s.selLast + 1)) - sx, 2.0f), nav.height), plUiTheme::Mix(T.m_Surface, T.m_Accent, 0.45f));
       }
 
       const float wx0 = xOf(m_dCountersStart);
       const float wx1 = std::max(xOf(m_dCountersStart + m_dCountersView), wx0 + 6.0f);
-      const plRectFloat window(wx0, nav.y, wx1 - wx0, nav.height);
+      const plUiRect window(wx0, nav.y, wx1 - wx0, nav.height);
       b.AddRect(window, Color(255, 255, 255, 26), 3.0f);
       b.AddRectOutline(window, T.m_Accent, 1.0f, 3.0f);
 
       // drag the window to scroll, its edges to resize, or press elsewhere to centre it there
       bool hovered = false, held = false;
-      m_Ui.ButtonBehavior(m_Ui.GetId("CountersNav"), plRectFloat(nav.x - 4.0f, nav.y, nav.width + 8.0f, nav.height), &hovered, &held);
+      m_Ui.ButtonBehavior(m_Ui.GetId("CountersNav"), plUiRect(nav.x - 4.0f, nav.y, nav.width + 8.0f, nav.height), &hovered, &held);
       const double mouseSlot = static_cast<double>((input.m_vMousePos.x - nav.x) / nav.width) * total;
       if (held && input.m_bMousePressed)
       {
@@ -514,7 +514,7 @@ namespace ppv
       if (m_CountersHidden.count(id) == 0)
         shown.push_back(id);
     }
-    const plRectFloat area(cx, y, cw, rect.y + rect.height - kPad - y);
+    const plUiRect area(cx, y, cw, rect.y + rect.height - kPad - y);
     if (shown.empty())
     {
       EmptyState(area, listed.empty() ? "No counter matches" : "Nothing ticked", listed.empty() ? "Change the filter on the left." : "Tick a counter on the left to chart it.");
@@ -554,7 +554,7 @@ namespace ppv
     std::vector<PlotSeries> series(1);
     for (std::size_t i = 0; i < shown.size(); ++i)
     {
-      const plRectFloat chart(area.x, contentY + static_cast<float>(i) * (plotH + gap), chartW, plotH);
+      const plUiRect chart(area.x, contentY + static_cast<float>(i) * (plotH + gap), chartW, plotH);
       if (chart.y + chart.height < area.y || chart.y > area.y + area.height)
         continue; // off screen: skip the work
       const std::uint32_t id = shown[i];
@@ -579,7 +579,7 @@ namespace ppv
 
   // ------------------------------------------------------------------------------------------------ Memory
 
-  void ViewerApp::DrawMemoryPage(const plRectFloat& rect)
+  void ViewerApp::DrawMemoryPage(const plUiRect& rect)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
@@ -640,20 +640,20 @@ namespace ppv
     const float w = rect.width - kPad * 2.0f;
     const float plotH = std::clamp(rect.height * 0.3f, 120.0f, 200.0f);
     const float halfW = (w - 10.0f) * 0.5f;
-    DrawPlot(m_Ui.GetId("HeapPlot"), plRectFloat(x, rect.y + kPad, halfW, plotH), "Heap memory", heap, first, count, "bytes", false);
-    DrawPlot(m_Ui.GetId("GpuMemPlot"), plRectFloat(x + halfW + 10.0f, rect.y + kPad, halfW, plotH), "GPU memory", gpu, first, count, "bytes", false);
+    DrawPlot(m_Ui.GetId("HeapPlot"), plUiRect(x, rect.y + kPad, halfW, plotH), "Heap memory", heap, first, count, "bytes", false);
+    DrawPlot(m_Ui.GetId("GpuMemPlot"), plUiRect(x + halfW + 10.0f, rect.y + kPad, halfW, plotH), "GPU memory", gpu, first, count, "bytes", false);
 
     float y = rect.y + kPad + plotH + 14.0f;
-    Text(plRectFloat(x, y, w, 16.0f), "AT FRAME " + FmtCount(snapshot->frameIndex), 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    Text(plUiRect(x, y, w, 16.0f), "AT FRAME " + FmtCount(snapshot->frameIndex), 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
     y += 22.0f;
     const float gpuW = std::clamp(w * 0.32f, 240.0f, 380.0f);
-    const plRectFloat treeRect(x, y, w - gpuW - 12.0f, rect.y + rect.height - y - kPad);
+    const plUiRect treeRect(x, y, w - gpuW - 12.0f, rect.y + rect.height - y - kPad);
 
     // --- allocators as a tree ---
-    const auto idOf = [](const pprf::AllocatorSample& a) -> plUInt64 { return a.allocatorId != 0 ? a.allocatorId : 0x100000000ull | a.nameId; };
-    const auto parentOf = [](const pprf::AllocatorSample& a) -> plUInt64 { return a.parentAllocatorId != 0 ? a.parentAllocatorId : a.parentNameId != 0 ? 0x100000000ull | a.parentNameId : plUiTreeRoot; };
-    std::unordered_map<plUInt64, std::vector<std::uint32_t>> children;
-    std::unordered_map<plUInt64, std::uint32_t> indexOf;
+    const auto idOf = [](const pprf::AllocatorSample& a) -> std::uint64_t { return a.allocatorId != 0 ? a.allocatorId : 0x100000000ull | a.nameId; };
+    const auto parentOf = [](const pprf::AllocatorSample& a) -> std::uint64_t { return a.parentAllocatorId != 0 ? a.parentAllocatorId : a.parentNameId != 0 ? 0x100000000ull | a.parentNameId : plUiTreeRoot; };
+    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> children;
+    std::unordered_map<std::uint64_t, std::uint32_t> indexOf;
     for (std::uint32_t i = 0; i < snapshot->allocators.size(); ++i)
     {
       children[parentOf(snapshot->allocators[i])].push_back(i);
@@ -661,7 +661,7 @@ namespace ppv
     }
     for (auto& [parent, list] : children)
       std::sort(list.begin(), list.end(), [&](std::uint32_t a, std::uint32_t c) { return snapshot->allocators[a].liveBytes > snapshot->allocators[c].liveBytes; });
-    if (m_MemoryTree.m_Expanded.IsEmpty())
+    if (m_MemoryTree.m_Expanded.empty())
     {
       for (const std::uint32_t root : children[plUiTreeRoot])
         m_MemoryTree.SetExpanded(idOf(snapshot->allocators[root]), true);
@@ -675,19 +675,19 @@ namespace ppv
       {"ALL TIME", 92.0f, 70.0f, plUiTextHAlign::Right, false, false},
     };
     plUiTreeModel model;
-    model.m_GetChildCount = [&](plUInt64 parent) -> plUInt32
+    model.m_GetChildCount = [&](std::uint64_t parent) -> std::uint32_t
     {
       const auto it = children.find(parent);
-      return it == children.end() ? 0 : static_cast<plUInt32>(it->second.size());
+      return it == children.end() ? 0 : static_cast<std::uint32_t>(it->second.size());
     };
-    model.m_GetChild = [&](plUInt64 parent, plUInt32 index) -> plUInt64 { return idOf(snapshot->allocators[children[parent][index]]); };
-    model.m_GetLabel = [&](plUInt64 item, plStringBuilder& out_label)
+    model.m_GetChild = [&](std::uint64_t parent, std::uint32_t index) -> std::uint64_t { return idOf(snapshot->allocators[children[parent][index]]); };
+    model.m_GetLabel = [&](std::uint64_t item, plUiString& out_label)
     {
       const auto it = indexOf.find(item);
       if (it != indexOf.end())
         out_label = SV(s.Name(snapshot->allocators[it->second].nameId));
     };
-    model.m_DrawCell = [&](plUInt64 item, plUInt32 col, const plRectFloat&, plUiTableCellContext& ctx)
+    model.m_DrawCell = [&](std::uint64_t item, std::uint32_t col, const plUiRect&, plUiTableCellContext& ctx)
     {
       const auto it = indexOf.find(item);
       if (it == indexOf.end())
@@ -704,16 +704,16 @@ namespace ppv
     };
     plUiTableStyle style;
     style.m_fRowHeight = 25.0f;
-    plUiTree::Draw(m_Ui, m_Ui.GetId("MemoryTree"), treeRect, plMakeArrayPtr(kColumns), model, m_MemoryTree, style);
+    plUiTree::Draw(m_Ui, m_Ui.GetId("MemoryTree"), treeRect, std::span(kColumns), model, m_MemoryTree, style);
 
     // --- GPU memory by category ---
-    const plRectFloat panel(x + w - gpuW, y, gpuW, treeRect.height);
+    const plUiRect panel(x + w - gpuW, y, gpuW, treeRect.height);
     Panel(panel);
     const std::uint64_t gpuTotal = gpuOf(*snapshot);
-    Text(plRectFloat(panel.x + 14.0f, panel.y + 10.0f, panel.width - 28.0f, 18.0f), "GPU memory", 12.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
-    Text(plRectFloat(panel.x + 14.0f, panel.y + 10.0f, panel.width - 28.0f, 18.0f), FmtBytes(gpuTotal), 12.5f, T.m_TextDim, plUiTextHAlign::Right);
+    Text(plUiRect(panel.x + 14.0f, panel.y + 10.0f, panel.width - 28.0f, 18.0f), "GPU memory", 12.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    Text(plUiRect(panel.x + 14.0f, panel.y + 10.0f, panel.width - 28.0f, 18.0f), FmtBytes(gpuTotal), 12.5f, T.m_TextDim, plUiTextHAlign::Right);
     if (snapshot->gpu.empty())
-      Text(plRectFloat(panel.x + 14.0f, panel.y + 40.0f, panel.width - 28.0f, 18.0f), "Not reported.", 12.5f, T.m_TextDim);
+      Text(plUiRect(panel.x + 14.0f, panel.y + 40.0f, panel.width - 28.0f, 18.0f), "Not reported.", 12.5f, T.m_TextDim);
     else
     {
       std::vector<std::uint32_t> order(snapshot->gpu.size());
@@ -727,10 +727,10 @@ namespace ppv
       {
         const pprf::GpuMemorySample& g = snapshot->gpu[i];
         const float share = gpuTotal > 0 ? static_cast<float>(static_cast<double>(g.bytes) / static_cast<double>(gpuTotal)) : 0.0f;
-        Text(plRectFloat(panel.x + 14.0f, gy, barW, 18.0f), s.Name(g.categoryId), 12.5f, T.m_Text);
-        Text(plRectFloat(panel.x + 14.0f, gy, barW, 18.0f), FmtBytes(g.bytes) + " \xC2\xB7 " + FmtPct(share), 12.0f, T.m_TextDim, plUiTextHAlign::Right);
-        b.AddRect(plRectFloat(panel.x + 14.0f, gy + 22.0f, barW, 6.0f), T.m_Line, 3.0f);
-        b.AddRect(plRectFloat(panel.x + 14.0f, gy + 22.0f, plMath::Max(barW * share, 2.0f), 6.0f), Color(170, 170, 178, 255), 3.0f);
+        Text(plUiRect(panel.x + 14.0f, gy, barW, 18.0f), s.Name(g.categoryId), 12.5f, T.m_Text);
+        Text(plUiRect(panel.x + 14.0f, gy, barW, 18.0f), FmtBytes(g.bytes) + " \xC2\xB7 " + FmtPct(share), 12.0f, T.m_TextDim, plUiTextHAlign::Right);
+        b.AddRect(plUiRect(panel.x + 14.0f, gy + 22.0f, barW, 6.0f), T.m_Line, 3.0f);
+        b.AddRect(plUiRect(panel.x + 14.0f, gy + 22.0f, plUiMath::Max(barW * share, 2.0f), 6.0f), Color(170, 170, 178, 255), 3.0f);
         gy += 42.0f;
       }
       b.PopClip();
@@ -739,7 +739,7 @@ namespace ppv
 
   // ------------------------------------------------------------------------------------------------ Compare
 
-  void ViewerApp::DrawComparePage(const plRectFloat& rect)
+  void ViewerApp::DrawComparePage(const plUiRect& rect)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
@@ -762,9 +762,9 @@ namespace ppv
 
     // --- header ---
     float y = rect.y + 10.0f;
-    Text(plRectFloat(x, y, 70.0f, 28.0f), "Baseline", 12.5f, T.m_TextDim);
+    Text(plUiRect(x, y, 70.0f, 28.0f), "Baseline", 12.5f, T.m_TextDim);
     const std::string baseTitle = base.title + " \xC2\xB7 " + FmtCount(base.FrameCount()) + " frames";
-    Text(plRectFloat(x + 66.0f, y, w - 420.0f, 28.0f), baseTitle, 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    Text(plUiRect(x + 66.0f, y, w - 420.0f, 28.0f), baseTitle, 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
     float right = rect.x + rect.width - kPad;
     if (ToolButtonRight(right, y, "Copy summary", plUiButtonStyle::Secondary, false, plUiIcons::kCopy))
     {
@@ -799,26 +799,26 @@ namespace ppv
     const float cardW = (w - 30.0f) / 4.0f;
     for (int i = 0; i < 4; ++i)
     {
-      const plRectFloat card(x + static_cast<float>(i) * (cardW + 10.0f), y, cardW, 66.0f);
+      const plUiRect card(x + static_cast<float>(i) * (cardW + 10.0f), y, cardW, 66.0f);
       Panel(card);
-      Text(plRectFloat(card.x + 12.0f, card.y + 8.0f, card.width - 24.0f, 14.0f), cards[i].label, 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+      Text(plUiRect(card.x + 12.0f, card.y + 8.0f, card.width - 24.0f, 14.0f), cards[i].label, 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
       const std::string before = cards[i].percentage ? FmtPct(cards[i].before) : FmtMs(cards[i].before);
       const std::string after = cards[i].percentage ? FmtPct(cards[i].after) : FmtMs(cards[i].after);
       const float bw = TextWidth(before, 13.0f);
-      Text(plRectFloat(card.x + 12.0f, card.y + 30.0f, bw + 2.0f, 24.0f), before, 13.0f, T.m_TextDim);
-      b.AddPath(plUiIcons::kChevronRight, plRectFloat(card.x + 18.0f + bw, card.y + 37.0f, 9.0f, 9.0f), T.m_TextFaint);
-      Text(plRectFloat(card.x + 34.0f + bw, card.y + 30.0f, 120.0f, 24.0f), after, 16.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+      Text(plUiRect(card.x + 12.0f, card.y + 30.0f, bw + 2.0f, 24.0f), before, 13.0f, T.m_TextDim);
+      b.AddPath(plUiIcons::kChevronRight, plUiRect(card.x + 18.0f + bw, card.y + 37.0f, 9.0f, 9.0f), T.m_TextFaint);
+      Text(plUiRect(card.x + 34.0f + bw, card.y + 30.0f, 120.0f, 24.0f), after, 16.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
 
       const double change = cards[i].percentage ? cards[i].after - cards[i].before : (cards[i].before > 0 ? cards[i].after / cards[i].before - 1.0 : 0.0);
       const bool worse = change > 0.02;
       const bool better = change < -0.02;
       const std::string delta = (change > 0 ? "+" : "") + FmtPct(change) + (cards[i].percentage ? " of frames" : "");
-      Text(plRectFloat(card.x + 12.0f, card.y + 30.0f, card.width - 24.0f, 24.0f), delta, 12.5f, worse ? T.m_Error : better ? T.m_Success : T.m_TextDim, plUiTextHAlign::Right, plUiFontSlot::SemiBold);
+      Text(plUiRect(card.x + 12.0f, card.y + 30.0f, card.width - 24.0f, 24.0f), delta, 12.5f, worse ? T.m_Error : better ? T.m_Success : T.m_TextDim, plUiTextHAlign::Right, plUiFontSlot::SemiBold);
     }
     y += 78.0f;
 
     // --- how frame times are spread: baseline as grey bars, this capture as the line ---
-    const plRectFloat histogram(x, y, w, 112.0f);
+    const plUiRect histogram(x, y, w, 112.0f);
     b.AddRect(histogram, T.m_Surface, plUiTheme::Slant(6.0f));
     {
       constexpr int kBins = 60;
@@ -838,35 +838,35 @@ namespace ppv
       for (int i = 0; i < kBins; ++i)
         top = std::max({top, before[i], after[i]});
 
-      const plRectFloat plot(histogram.x + 12.0f, histogram.y + 26.0f, histogram.width - 24.0f, histogram.height - 46.0f);
+      const plUiRect plot(histogram.x + 12.0f, histogram.y + 26.0f, histogram.width - 24.0f, histogram.height - 46.0f);
       const float binW = plot.width / kBins;
-      plVec2 line[kBins * 2];
+      plUiVec2 line[kBins * 2];
       for (int i = 0; i < kBins; ++i)
       {
         const float hb = before[i] / top * plot.height;
         if (hb > 0.0f)
-          b.AddRect(plRectFloat(plot.x + binW * static_cast<float>(i) + 1.0f, plot.y + plot.height - hb, binW - 2.0f, hb), Color(92, 92, 100, 255));
+          b.AddRect(plUiRect(plot.x + binW * static_cast<float>(i) + 1.0f, plot.y + plot.height - hb, binW - 2.0f, hb), Color(92, 92, 100, 255));
         const float ha = after[i] / top * plot.height;
-        line[i * 2] = plVec2(plot.x + binW * static_cast<float>(i), plot.y + plot.height - ha);
-        line[i * 2 + 1] = plVec2(plot.x + binW * static_cast<float>(i + 1), plot.y + plot.height - ha);
+        line[i * 2] = plUiVec2(plot.x + binW * static_cast<float>(i), plot.y + plot.height - ha);
+        line[i * 2 + 1] = plUiVec2(plot.x + binW * static_cast<float>(i + 1), plot.y + plot.height - ha);
       }
-      b.AddPolyline(plMakeArrayPtr(line), T.m_Accent, 1.5f);
+      b.AddPolyline(std::span(line), T.m_Accent, 1.5f);
       const float budgetX = plot.x + static_cast<float>(budget / maxMs) * plot.width;
-      const plVec2 tick[] = {plVec2(budgetX, plot.y - 4.0f), plVec2(budgetX, plot.y + plot.height)};
-      b.AddDashedPolyline(plMakeArrayPtr(tick), T.m_Text, 1.0f, 4.0f, 3.0f);
-      Mono(plRectFloat(budgetX + 5.0f, plot.y - 6.0f, 120.0f, 14.0f), "budget " + FmtMs(budget), 10.5f, T.m_TextDim);
-      Mono(plRectFloat(plot.x, plot.y + plot.height + 3.0f, 60.0f, 14.0f), "0", 10.5f, T.m_TextFaint);
-      Mono(plRectFloat(plot.x + plot.width - 100.0f, plot.y + plot.height + 3.0f, 100.0f, 14.0f), FmtMs(maxMs) + " or more", 10.5f, T.m_TextFaint, plUiTextHAlign::Right);
+      const plUiVec2 tick[] = {plUiVec2(budgetX, plot.y - 4.0f), plUiVec2(budgetX, plot.y + plot.height)};
+      b.AddDashedPolyline(std::span(tick), T.m_Text, 1.0f, 4.0f, 3.0f);
+      Mono(plUiRect(budgetX + 5.0f, plot.y - 6.0f, 120.0f, 14.0f), "budget " + FmtMs(budget), 10.5f, T.m_TextDim);
+      Mono(plUiRect(plot.x, plot.y + plot.height + 3.0f, 60.0f, 14.0f), "0", 10.5f, T.m_TextFaint);
+      Mono(plUiRect(plot.x + plot.width - 100.0f, plot.y + plot.height + 3.0f, 100.0f, 14.0f), FmtMs(maxMs) + " or more", 10.5f, T.m_TextFaint, plUiTextHAlign::Right);
 
-      Text(plRectFloat(histogram.x + 12.0f, histogram.y + 5.0f, 300.0f, 18.0f), "How long frames take", 12.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+      Text(plUiRect(histogram.x + 12.0f, histogram.y + 5.0f, 300.0f, 18.0f), "How long frames take", 12.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
       float lx = histogram.x + histogram.width - 12.0f;
       const auto legend = [&](const char* label, const Color& color)
       {
         const float tw = TextWidth(label, 12.0f);
         lx -= tw;
-        Text(plRectFloat(lx, histogram.y + 5.0f, tw + 2.0f, 18.0f), label, 12.0f, T.m_TextDim);
+        Text(plUiRect(lx, histogram.y + 5.0f, tw + 2.0f, 18.0f), label, 12.0f, T.m_TextDim);
         lx -= 12.0f;
-        b.AddRect(plRectFloat(lx, histogram.y + 11.0f, 7.0f, 7.0f), color, 2.0f);
+        b.AddRect(plUiRect(lx, histogram.y + 11.0f, 7.0f, 7.0f), color, 2.0f);
         lx -= 16.0f;
       };
       legend("This capture", T.m_Accent);
@@ -877,12 +877,12 @@ namespace ppv
     // --- what changed, scope by scope ---
     static const char* const kKinds[] = {"CPU scopes", "GPU passes"};
     static const char* const kFilters[] = {"All", "Slower", "Faster", "New or removed"};
-    m_Ui.Segmented(m_Ui.GetId("CompareKind"), plRectFloat(x, y, 210.0f, 28.0f), plMakeArrayPtr(kKinds), m_uiCompareKind);
-    m_Ui.Segmented(m_Ui.GetId("CompareFilter"), plRectFloat(x + 220.0f, y, 410.0f, 28.0f), plMakeArrayPtr(kFilters), m_uiCompareFilter);
+    m_Ui.Segmented(m_Ui.GetId("CompareKind"), plUiRect(x, y, 210.0f, 28.0f), std::span(kKinds), m_uiCompareKind);
+    m_Ui.Segmented(m_Ui.GetId("CompareFilter"), plUiRect(x + 220.0f, y, 410.0f, 28.0f), std::span(kFilters), m_uiCompareFilter);
     if (w > 870.0f)
     {
       float noiseUs = m_fCompareNoiseMs * 1000.0f;
-      m_Ui.Slider(m_Ui.GetId("CompareNoise"), plRectFloat(x + 644.0f, y - 10.0f, w - 644.0f, 28.0f), "Ignore changes under", noiseUs, 0.0f, 500.0f, " \xC2\xB5s");
+      m_Ui.Slider(m_Ui.GetId("CompareNoise"), plUiRect(x + 644.0f, y - 10.0f, w - 644.0f, 28.0f), "Ignore changes under", noiseUs, 0.0f, 500.0f, " \xC2\xB5s");
       m_fCompareNoiseMs = noiseUs / 1000.0f;
     }
     y += 38.0f;
@@ -892,7 +892,7 @@ namespace ppv
       const Session* base = nullptr;
       const Session* test = nullptr;
       std::uint64_t baseVersion = 0, testVersion = 0;
-      plUInt32 kind = 99;
+      std::uint32_t kind = 99;
       std::vector<DiffRow> rows;
     } cache;
     if (cache.base != &base || cache.test != &s || cache.baseVersion != base.version || cache.testVersion != s.version || cache.kind != m_uiCompareKind)
@@ -946,7 +946,7 @@ namespace ppv
       if (keep)
         order.push_back(i);
     }
-    const plInt32 column = m_CompareTable.m_Header.m_iSortColumn;
+    const std::int32_t column = m_CompareTable.m_Header.m_iSortColumn;
     const bool ascending = m_CompareTable.m_Header.m_bSortAscending;
     std::stable_sort(order.begin(), order.end(), [&](std::uint32_t ia, std::uint32_t ib)
       {
@@ -973,14 +973,14 @@ namespace ppv
     for (const DiffRow& row : cache.rows)
       largest = std::max(largest, std::abs(row.Delta()));
 
-    plUInt32 selectedRow = plInvalidIndex;
+    std::uint32_t selectedRow = plUiInvalidIndex;
     const std::string_view selectedName = s.Name(s.selName);
-    for (plUInt32 r = 0; r < order.size(); ++r)
+    for (std::uint32_t r = 0; r < order.size(); ++r)
     {
       if (s.selName != 0 && cache.rows[order[r]].name == selectedName)
         selectedRow = r;
     }
-    if (selectedRow == plInvalidIndex)
+    if (selectedRow == plUiInvalidIndex)
     {
       if (m_CompareTable.GetSelectionCount() != 0)
         m_CompareTable.ClearSelection();
@@ -991,9 +991,9 @@ namespace ppv
     plUiTableStyle style;
     style.m_fRowHeight = 25.0f;
     style.m_fCellPadding = 10.0f;
-    const plRectFloat tableRect(x, y, w, rect.y + rect.height - y - kPad);
-    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("CompareTable"), tableRect, plMakeArrayPtr(kColumns), static_cast<plUInt32>(order.size()), m_CompareTable,
-      [&](plUInt32 r, plUInt32 col, const plRectFloat&, plUiTableCellContext& ctx)
+    const plUiRect tableRect(x, y, w, rect.y + rect.height - y - kPad);
+    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("CompareTable"), tableRect, std::span(kColumns), static_cast<std::uint32_t>(order.size()), m_CompareTable,
+      [&](std::uint32_t r, std::uint32_t col, const plUiRect&, plUiTableCellContext& ctx)
       {
         const DiffRow& row = cache.rows[order[r]];
         const double delta = row.Delta();
@@ -1017,15 +1017,15 @@ namespace ppv
           case 3:
           {
             // slower grows to the right of the centre line, faster to the left
-            const plRectFloat content = ctx.GetContentRect();
+            const plUiRect content = ctx.GetContentRect();
             const float half = (content.width - 76.0f) * 0.5f;
             const float cx = content.x + half;
             const float cy = content.y + content.height * 0.5f;
             const float bw = half * static_cast<float>(std::abs(delta) / largest);
-            ctx.GetBuilder().AddRect(plRectFloat(cx, content.y + 3.0f, 1.0f, content.height - 6.0f), T.m_LineStrong);
+            ctx.GetBuilder().AddRect(plUiRect(cx, content.y + 3.0f, 1.0f, content.height - 6.0f), T.m_LineStrong);
             if (bw > 0.5f)
-              ctx.GetBuilder().AddRect(plRectFloat(delta > 0 ? cx + 1.0f : cx - bw, cy - 3.0f, bw, 6.0f), tone, 2.0f);
-            m_Ui.Label(plUiFontSlot::Body, plRectFloat(content.x + half * 2.0f + 6.0f, content.y, 70.0f, content.height), SV((delta > 0 ? "+" : delta < 0 ? "-" : "") + FmtMs(std::abs(delta))), 12.0f, tone);
+              ctx.GetBuilder().AddRect(plUiRect(delta > 0 ? cx + 1.0f : cx - bw, cy - 3.0f, bw, 6.0f), tone, 2.0f);
+            m_Ui.Label(plUiFontSlot::Body, plUiRect(content.x + half * 2.0f + 6.0f, content.y, 70.0f, content.height), SV((delta > 0 ? "+" : delta < 0 ? "-" : "") + FmtMs(std::abs(delta))), 12.0f, tone);
             break;
           }
           default:
@@ -1037,12 +1037,12 @@ namespace ppv
       style);
     if (result.m_bSelectionChanged)
     {
-      plDynamicArray<plUInt32> rows;
+      plUiArray<std::uint32_t> rows;
       m_CompareTable.GetSelectedRows(rows);
-      if (!rows.IsEmpty() && rows[0] < order.size())
+      if (!rows.empty() && rows[0] < order.size())
         SelectScope(s.cap.FindString(cache.rows[order[rows[0]]].name));
     }
     if (order.empty())
-      Text(plRectFloat(tableRect.x, tableRect.y + 48.0f, tableRect.width, 20.0f), "Nothing matches this filter.", 12.5f, T.m_TextDim, plUiTextHAlign::Center);
+      Text(plUiRect(tableRect.x, tableRect.y + 48.0f, tableRect.width, 20.0f), "Nothing matches this filter.", 12.5f, T.m_TextDim, plUiTextHAlign::Center);
   }
 } // namespace ppv

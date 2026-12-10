@@ -1,7 +1,4 @@
-#include <Foundation/Configuration/Startup.h>
-#include <Foundation/Logging/ConsoleWriter.h>
-#include <Foundation/Logging/Log.h>
-#include <Foundation/Utilities/CommandLineUtils.h>
+#include <UiBase/UiLog.h>
 #include <Viewer/ViewerApp.h>
 
 #include <cstdio>
@@ -26,10 +23,10 @@ namespace
       {
         int w = 0, h = 0;
         if (sscanf_s(argv[++i], "%dx%d", &w, &h) == 2 && w >= 640 && h >= 400)
-          o.size = plSizeU32(static_cast<plUInt32>(w), static_cast<plUInt32>(h));
+          o.size = plUiSizeU32(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h));
       }
       else if (bHasValue && strcmp(a, "--page") == 0)
-        o.page = static_cast<plUInt32>(atoi(argv[++i]));
+        o.page = static_cast<std::uint32_t>(atoi(argv[++i]));
       else if (bHasValue && strcmp(a, "--tab") == 0)
         o.tab = atoi(argv[++i]);
       else if (bHasValue && strcmp(a, "--select") == 0)
@@ -78,7 +75,7 @@ namespace
           o.gestures.push_back(g);
       }
       else if (bHasValue && strcmp(a, "--wait") == 0)
-        o.waitMs = static_cast<plUInt32>(atoi(argv[++i]));
+        o.waitMs = static_cast<std::uint32_t>(atoi(argv[++i]));
       else if (strcmp(a, "--stop-capture") == 0)
         o.stopCapture = true;
       else if (strcmp(a, "--demo") == 0)
@@ -94,28 +91,24 @@ namespace
 
 int main(int argc, const char** argv)
 {
-  plStartup::StartupCoreSystems();
-  plGlobalLog::AddLogWriter(plLogWriter::Console::LogMessageHandler);
-  plCommandLineUtils::GetGlobalInstance()->SetCommandLine(argc, argv);
-
   const ppv::Options options = ParseCommandLine(argc, argv);
 
   // micro sign and middle dot, besides the code points every PlasmaUI font has
-  static const plUInt32 kExtraCodepoints[] = {0xB5, 0xB7};
+  static const std::uint32_t kExtraCodepoints[] = {0xB5, 0xB7};
 
   plUiAppDesc desc;
   desc.m_sTitle = "Plasma Profiler";
-  desc.m_Size = plSizeU32(1440, 900);
-  desc.m_MinSize = plSizeU32(1024, 640);
+  desc.m_Size = plUiSizeU32(1440, 900);
+  desc.m_MinSize = plUiSizeU32(1024, 640);
   desc.m_sAppName = "PlasmaProfiler";
   desc.m_bHeadless = !options.snapshotPath.empty();
-  desc.m_ExtraCodepoints = plMakeArrayPtr(kExtraCodepoints);
+  desc.m_ExtraCodepoints = std::span(kExtraCodepoints);
 
   int iExitCode = 1;
   {
     plUiApp uiApp;
     if (uiApp.Startup(desc).Failed())
-      plLog::Error("Plasma Profiler: failed to start the DirectX 12 backend, the window or the fonts.");
+      plUiLog::Error("Plasma Profiler: failed to start the DirectX 12 backend, the window or the fonts.");
     else
     {
       ppv::ViewerApp app(uiApp);
@@ -125,6 +118,5 @@ int main(int argc, const char** argv)
     uiApp.Shutdown();
   }
 
-  plStartup::ShutdownCoreSystems();
   return iExitCode;
 }

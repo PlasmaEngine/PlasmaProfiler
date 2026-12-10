@@ -46,7 +46,7 @@ namespace ppv
     m_fTlSpanUs = 0;
   }
 
-  void ViewerApp::DrawTimelinePage(const plRectFloat& rect)
+  void ViewerApp::DrawTimelinePage(const plUiRect& rect)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
@@ -58,16 +58,16 @@ namespace ppv
     {
       float x = rect.x + 12.0f;
       const float y = rect.y + 8.0f;
-      m_Ui.Segmented(m_Ui.GetId("TlShade"), plRectFloat(x, y, 280.0f, 28.0f), plMakeArrayPtr(kShadeNames), m_uiTlShade);
+      m_Ui.Segmented(m_Ui.GetId("TlShade"), plUiRect(x, y, 280.0f, 28.0f), std::span(kShadeNames), m_uiTlShade);
       x += 288.0f;
       if (ToolButton(x, y, "Fit selection", plUiButtonStyle::Quiet))
         m_fTlSpanUs = 0;
       const char* hint = m_uiTlShade == 1 ? "Red means a call took longer than this scope usually does." : "Scroll to zoom, drag to pan, double-click a scope to zoom to it.";
-      Text(plRectFloat(x + 4.0f, y, rect.x + rect.width - x - 16.0f, 28.0f), hint, 12.0f, T.m_TextFaint, plUiTextHAlign::Right);
+      Text(plUiRect(x + 4.0f, y, rect.x + rect.width - x - 16.0f, 28.0f), hint, 12.0f, T.m_TextFaint, plUiTextHAlign::Right);
     }
 
-    const plRectFloat ruler(rect.x, rect.y + kToolbarHeight, rect.width, kRulerHeight);
-    const plRectFloat area(rect.x, ruler.y + kRulerHeight, rect.width, rect.height - kToolbarHeight - kRulerHeight);
+    const plUiRect ruler(rect.x, rect.y + kToolbarHeight, rect.width, kRulerHeight);
+    const plUiRect area(rect.x, ruler.y + kRulerHeight, rect.width, rect.height - kToolbarHeight - kRulerHeight);
     if (area.height < 20.0f || area.width < 20.0f)
       return;
 
@@ -147,7 +147,7 @@ namespace ppv
           gpuQueues[static_cast<int>(pass.queue) % 3] = true;
       }
     }
-    PL_IGNORE_UNUSED(threadLanes);
+    PLUI_IGNORE_UNUSED(threadLanes);
     for (int q = 0; q < 3; ++q)
     {
       if (!gpuQueues[q])
@@ -186,12 +186,12 @@ namespace ppv
       const int decimals = std::clamp(static_cast<int>(std::ceil(-std::log10(step / unitUs) - 1e-9)), 0, 4);
       for (double t = std::ceil(m_fTlStartUs / step) * step; t < m_fTlStartUs + m_fTlSpanUs; t += step)
       {
-        const float x = plMath::Round(xOf(t));
-        b.AddRect(plRectFloat(x, ruler.y + ruler.height - 6.0f, 1.0f, 6.0f), T.m_LineStrong);
+        const float x = plUiMath::Round(xOf(t));
+        b.AddRect(plUiRect(x, ruler.y + ruler.height - 6.0f, 1.0f, 6.0f), T.m_LineStrong);
         const double shown = std::abs(t) < step * 0.5 ? 0.0 : t;
         char label[48];
         snprintf(label, sizeof(label), "%.*f%s", decimals, shown / unitUs, unitName);
-        Mono(plRectFloat(x + 4.0f, ruler.y, 90.0f, ruler.height - 2.0f), shown == 0.0 ? std::string("0") : std::string(label), 10.5f, T.m_TextFaint);
+        Mono(plUiRect(x + 4.0f, ruler.y, 90.0f, ruler.height - 2.0f), shown == 0.0 ? std::string("0") : std::string(label), 10.5f, T.m_TextFaint);
       }
     }
     b.PopClip();
@@ -211,14 +211,14 @@ namespace ppv
       const float xCpu = xOf(begin + cpuUs);
       const float xEnd = xOf(begin + spanUs);
       if (xEnd - xCpu > 1.0f)
-        b.AddRect(plRectFloat(xCpu, area.y, xEnd - xCpu, area.height), Color(12, 12, 13, 255));
+        b.AddRect(plUiRect(xCpu, area.y, xEnd - xCpu, area.height), Color(12, 12, 13, 255));
       if (cpuUs > budgetUs)
-        b.AddRect(plRectFloat(xOf(begin + budgetUs), area.y, xCpu - xOf(begin + budgetUs), area.height), plUiTheme::Mix(T.m_Field, T.m_Error, 0.09f));
+        b.AddRect(plUiRect(xOf(begin + budgetUs), area.y, xCpu - xOf(begin + budgetUs), area.height), plUiTheme::Mix(T.m_Field, T.m_Error, 0.09f));
       if (pxPerFrame > 12.0f)
-        b.AddRect(plRectFloat(plMath::Round(x), area.y, 1.0f, area.height), slot >= s.selFirst && slot <= s.selLast + 1 ? T.m_LineStrong : T.m_Line);
+        b.AddRect(plUiRect(plUiMath::Round(x), area.y, 1.0f, area.height), slot >= s.selFirst && slot <= s.selLast + 1 ? T.m_LineStrong : T.m_Line);
     }
 
-    const plVec2 mouse = input.m_vMousePos;
+    const plUiVec2 mouse = input.m_vMousePos;
     const bool mouseInArea = m_Ui.IsHot(area);
     struct Hit
     {
@@ -236,9 +236,9 @@ namespace ppv
     std::vector<std::uint32_t> selfUs;
     const bool lowDetail = pxPerFrame < 2.0f;
 
-    const auto drawBlock = [&](const plRectFloat& r, std::uint32_t nameId, Color fill, bool selectedName, bool selectedInstance, bool straddle)
+    const auto drawBlock = [&](const plUiRect& r, std::uint32_t nameId, Color fill, bool selectedName, bool selectedInstance, bool straddle)
     {
-      const plRectFloat body(r.x, r.y, r.width > 3.0f ? r.width - 1.0f : r.width, r.height - 1.0f);
+      const plUiRect body(r.x, r.y, r.width > 3.0f ? r.width - 1.0f : r.width, r.height - 1.0f);
       b.AddRect(body, fill);
       if (selectedName && m_uiTlShade == 1)
         b.AddRectOutline(body, T.m_Accent, 1.0f, 0.0f);
@@ -250,8 +250,8 @@ namespace ppv
         const float h = body.height / 3.0f;
         for (int k = 0; k < 3; ++k)
         {
-          const plVec2 tri[] = {plVec2(body.x, body.y + h * static_cast<float>(k)), plVec2(body.x + 4.0f, body.y + h * (static_cast<float>(k) + 0.5f)), plVec2(body.x, body.y + h * static_cast<float>(k + 1))};
-          b.AddTriangles(plMakeArrayPtr(tri), T.m_Field);
+          const plUiVec2 tri[] = {plUiVec2(body.x, body.y + h * static_cast<float>(k)), plUiVec2(body.x + 4.0f, body.y + h * (static_cast<float>(k) + 0.5f)), plUiVec2(body.x, body.y + h * static_cast<float>(k + 1))};
+          b.AddTriangles(std::span(tri), T.m_Field);
         }
       }
       if (body.width >= kMinLabelWidth)
@@ -260,9 +260,9 @@ namespace ppv
         const float right = body.x + body.width - 3.0f;
         if (right - left > 20.0f)
         {
-          b.PushClip(plRectFloat(left, body.y, right - left, body.height));
+          b.PushClip(plUiRect(left, body.y, right - left, body.height));
           const bool onAccent = selectedName && m_uiTlShade == 0;
-          Text(plRectFloat(left, body.y, 600.0f, body.height), s.Name(nameId), 11.5f, onAccent ? T.m_OnAccent : T.m_Text, plUiTextHAlign::Left, onAccent ? plUiFontSlot::SemiBold : plUiFontSlot::Body);
+          Text(plUiRect(left, body.y, 600.0f, body.height), s.Name(nameId), 11.5f, onAccent ? T.m_OnAccent : T.m_Text, plUiTextHAlign::Left, onAccent ? plUiFontSlot::SemiBold : plUiFontSlot::Body);
           b.PopClip();
         }
       }
@@ -310,7 +310,7 @@ namespace ppv
             last = std::floor(x0);
           }
 
-          const plRectFloat r(x0, laneTop + static_cast<float>(depth) * kRowHeight, w, kRowHeight);
+          const plUiRect r(x0, laneTop + static_cast<float>(depth) * kRowHeight, w, kRowHeight);
           const bool selectedName = sc.nameId == s.selName && s.selName != 0;
           const bool selectedInstance = !m_SelInstance.gpu && m_SelInstance.slot == slot && m_SelInstance.threadId == p.threadId && m_SelInstance.index == i;
           const bool straddle = (sc.flags & pprf::ScopeFlags::Straddle) != 0;
@@ -362,7 +362,7 @@ namespace ppv
           const float x1 = xOf(begin + pass.durationUs);
           if (x1 < area.x || x0 > area.x + area.width)
             continue;
-          const plRectFloat r(x0, area.y + lane.y + kLaneHeader - m_fTlScrollY, std::max(x1 - x0, 1.0f), kRowHeight);
+          const plUiRect r(x0, area.y + lane.y + kLaneHeader - m_fTlScrollY, std::max(x1 - x0, 1.0f), kRowHeight);
           const bool selectedName = pass.nameId == s.selName && s.selName != 0;
           const bool selectedInstance = m_SelInstance.gpu && m_SelInstance.slot == slot && m_SelInstance.index == i && m_SelInstance.threadId == lane.threadId;
           Color fill = selectedName && m_uiTlShade == 0 ? T.m_Accent : NameShade(pass.nameId);
@@ -393,7 +393,7 @@ namespace ppv
         continue;
       m_Ui.HLine(area.x, y, area.width, T.m_Line);
       const float labelW = TextWidth(lane.label, 11.5f, plUiFontSlot::SemiBold) + 34.0f;
-      const plRectFloat header(area.x + 6.0f, y + 3.0f, labelW, kLaneHeader - 5.0f);
+      const plUiRect header(area.x + 6.0f, y + 3.0f, labelW, kLaneHeader - 5.0f);
       bool hovered = false;
       if (m_Ui.ButtonBehavior(m_Ui.GetId(0x7A000000ull + lane.threadId), header, &hovered))
       {
@@ -403,8 +403,8 @@ namespace ppv
           m_TlFolded.insert(lane.threadId);
       }
       b.AddRect(header, hovered ? T.m_Raised : T.m_Field, 4.0f);
-      b.AddPath(lane.folded ? plUiIcons::kChevronRight : plUiIcons::kChevronDown, plRectFloat(header.x + 6.0f, header.y + 4.5f, 8.0f, 8.0f), T.m_TextDim);
-      Text(plRectFloat(header.x + 20.0f, header.y, labelW, header.height), lane.label, 11.5f, lane.threadId == mainThread ? T.m_Text : T.m_TextDim, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+      b.AddPath(lane.folded ? plUiIcons::kChevronRight : plUiIcons::kChevronDown, plUiRect(header.x + 6.0f, header.y + 4.5f, 8.0f, 8.0f), T.m_TextDim);
+      Text(plUiRect(header.x + 20.0f, header.y, labelW, header.height), lane.label, 11.5f, lane.threadId == mainThread ? T.m_Text : T.m_TextDim, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
     }
 
     // frame numbers along the bottom edge
@@ -413,7 +413,7 @@ namespace ppv
       for (std::size_t slot = vFirst; slot < vEnd; ++slot)
       {
         const float x = xOf(static_cast<double>(frames[slot].frame.beginUs) - baseUs);
-        Mono(plRectFloat(x + 5.0f, area.y + area.height - 18.0f, 120.0f, 14.0f), "frame " + FmtCount(frames[slot].frame.frameIndex), 10.5f, T.m_TextFaint);
+        Mono(plUiRect(x + 5.0f, area.y + area.height - 18.0f, 120.0f, 14.0f), "frame " + FmtCount(frames[slot].frame.frameIndex), 10.5f, T.m_TextFaint);
       }
     }
     b.PopClip();
@@ -422,7 +422,7 @@ namespace ppv
       EmptyState(area, "No scopes in these frames", "The application sent frame times only. Raise the detail level to Frame or Full to see scopes.");
 
     // --- input ---
-    const plRectFloat canvas(area.x, ruler.y, area.width, area.height + kRulerHeight);
+    const plUiRect canvas(area.x, ruler.y, area.width, area.height + kRulerHeight);
     const plUiId id = m_Ui.GetId("TimelineCanvas");
     bool hovered = false, held = false;
     const bool clicked = m_Ui.ButtonBehavior(id, canvas, &hovered, &held);
@@ -449,7 +449,7 @@ namespace ppv
     }
     else if (held)
     {
-      const plVec2 delta = mouse - m_vTlPress;
+      const plUiVec2 delta = mouse - m_vTlPress;
       if (!m_bTlDragging && (std::abs(delta.x) > 3.0f || std::abs(delta.y) > 3.0f))
         m_bTlDragging = true;
       if (m_bTlDragging)

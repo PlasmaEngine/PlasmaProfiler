@@ -1,6 +1,6 @@
 #include <Viewer/ViewerApp.h>
 
-#include <Foundation/Logging/Log.h>
+#include <UiBase/UiLog.h>
 #include <UiPlatformWin32/UiPlatformShell.h>
 
 #include <algorithm>
@@ -24,9 +24,9 @@ namespace ppv
     const char* const kDetailNames[] = {"Summary", "Frame", "Full", "Deep"};
     const plUiFileFilter kCaptureFilter[] = {{"Plasma Profiler captures", "*.plprof"}, {"All files", "*.*"}};
 
-    plStringView SV(std::string_view s)
+    plUiStringView SV(std::string_view s)
     {
-      return plStringView(s.data(), static_cast<plUInt32>(s.size()));
+      return plUiStringView(s.data(), static_cast<std::uint32_t>(s.size()));
     }
 
     std::filesystem::path PathFromUtf8(const std::string& text)
@@ -44,12 +44,12 @@ namespace ppv
     {
       if (!img.IsValid())
         return false;
-      const plUInt32 w = img.m_uiWidth;
-      const plUInt32 h = img.m_uiHeight;
-      const plUInt32 stride = (w * 3 + 3u) & ~3u;
-      const plUInt32 imageBytes = stride * h;
+      const std::uint32_t w = img.m_uiWidth;
+      const std::uint32_t h = img.m_uiHeight;
+      const std::uint32_t stride = (w * 3 + 3u) & ~3u;
+      const std::uint32_t imageBytes = stride * h;
       std::vector<unsigned char> bmp(54u + imageBytes, 0);
-      const auto put32 = [&bmp](std::size_t at, plUInt32 v) { memcpy(&bmp[at], &v, 4); };
+      const auto put32 = [&bmp](std::size_t at, std::uint32_t v) { memcpy(&bmp[at], &v, 4); };
       bmp[0] = 'B';
       bmp[1] = 'M';
       put32(2, 54u + imageBytes);
@@ -60,12 +60,12 @@ namespace ppv
       bmp[26] = 1;
       bmp[28] = 24;
       put32(34, imageBytes);
-      for (plUInt32 y = 0; y < h; ++y)
+      for (std::uint32_t y = 0; y < h; ++y)
       {
         unsigned char* row = bmp.data() + 54u + static_cast<std::size_t>(h - 1 - y) * stride;
-        for (plUInt32 x = 0; x < w; ++x)
+        for (std::uint32_t x = 0; x < w; ++x)
         {
-          const plColorGammaUB px = img.GetPixel(x, y);
+          const plUiColor8 px = img.GetPixel(x, y);
           row[x * 3 + 0] = px.b;
           row[x * 3 + 1] = px.g;
           row[x * 3 + 2] = px.r;
@@ -97,7 +97,7 @@ namespace ppv
   void ViewerApp::Initialize(const Options& options)
   {
     // PlasmaUI's dark theme with the profiler's own accent, Arc cyan.
-    m_Theme = plUiTheme::Resolve(false, 0);
+    m_Theme = plUiTheme::Resolve(false, plUiAccent::Cyan);
     m_Theme.m_Accent = Color(47, 211, 247, 255);
     m_Theme.m_AccentInk = m_Theme.m_Accent;
     m_Theme.m_OnAccent = Color(17, 17, 18, 255);
@@ -106,7 +106,7 @@ namespace ppv
 
     m_bHeadless = !options.snapshotPath.empty();
     m_Size = options.size;
-    m_Page = static_cast<Page>(std::min<plUInt32>(options.page, static_cast<plUInt32>(Page::Count) - 1));
+    m_Page = static_cast<Page>(std::min<std::uint32_t>(options.page, static_cast<std::uint32_t>(Page::Count) - 1));
     m_ConnectAddress.SetText("localhost:8086");
     m_Toasts.m_fWidth = 380.0f;
 
@@ -114,13 +114,13 @@ namespace ppv
 
     if (!m_bHeadless)
     {
-      plStringBuilder key;
+      std::string key;
       for (std::size_t i = 0; i < kMaxRecent; ++i)
       {
-        key.SetFormat("Recent{}", i);
-        const plString path = m_App.GetSettings().GetString(key);
-        if (!path.IsEmpty())
-          m_Recent.push_back(path.GetData());
+        key = std::format("Recent{}", i);
+        const plUiString path = m_App.GetSettings().GetString(key);
+        if (!path.empty())
+          m_Recent.push_back(path.c_str());
       }
       m_fInspectorWidth = static_cast<float>(m_App.GetSettings().GetFloat("InspectorWidth", 340.0));
     }
@@ -143,7 +143,7 @@ namespace ppv
     }
     if (options.tab >= 0)
     {
-      const plUInt32 tab = static_cast<plUInt32>(options.tab);
+      const std::uint32_t tab = static_cast<std::uint32_t>(options.tab);
       m_uiInspectorTab = tab;
       m_uiScopesMode = tab % 2;
       m_uiSamplesMode = tab % 2;
@@ -151,18 +151,18 @@ namespace ppv
       m_uiCompareKind = tab % 2;
     }
     if (options.mouseX >= 0.0f)
-      m_SnapshotInput.m_vMousePos = plVec2(options.mouseX, options.mouseY);
+      m_SnapshotInput.m_vMousePos = plUiVec2(options.mouseX, options.mouseY);
   }
 
   int ViewerApp::RunInteractive()
   {
-    const int code = m_App.Run(plMakeDelegate(&ViewerApp::OnFrame, this));
+    const int code = m_App.Run(std::bind_front(&ViewerApp::OnFrame, this));
 
-    plStringBuilder key;
+    std::string key;
     for (std::size_t i = 0; i < kMaxRecent; ++i)
     {
-      key.SetFormat("Recent{}", i);
-      m_App.GetSettings().SetString(key, i < m_Recent.size() ? SV(m_Recent[i]) : plStringView());
+      key = std::format("Recent{}", i);
+      m_App.GetSettings().SetString(key, i < m_Recent.size() ? SV(m_Recent[i]) : plUiStringView());
     }
     m_App.GetSettings().SetFloat("InspectorWidth", m_fInspectorWidth);
     return code;
@@ -171,13 +171,13 @@ namespace ppv
   int ViewerApp::RunSnapshot(const Options& options)
   {
     const char* szPath = options.snapshotPath.c_str();
-    const plUInt32 uiWaitMs = options.waitMs;
+    const std::uint32_t uiWaitMs = options.waitMs;
     const bool bStopCapture = options.stopCapture;
 
     // Live sessions get time to receive data, optionally with a Stop capture in the middle, so the snapshot can show it.
-    const auto receive = [this](plUInt32 uiMs)
+    const auto receive = [this](std::uint32_t uiMs)
     {
-      for (plUInt32 waited = 0; waited < uiMs && m_Session; waited += 25)
+      for (std::uint32_t waited = 0; waited < uiMs && m_Session; waited += 25)
       {
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         m_Session->Pump();
@@ -186,12 +186,12 @@ namespace ppv
     receive(uiWaitMs);
     if (m_Session && m_Session->IsLive())
     {
-      plLog::Info("Plasma Profiler: live, {} frames kept in {} bytes.", static_cast<plUInt64>(m_Session->FrameCount()), static_cast<plUInt64>(m_Session->KeptBytes()));
+      plUiLog::Info("Plasma Profiler: live, {} frames kept in {} bytes.", static_cast<std::uint64_t>(m_Session->FrameCount()), static_cast<std::uint64_t>(m_Session->KeptBytes()));
       if (bStopCapture)
       {
         m_Session->StopCapture();
         receive(uiWaitMs);
-        plLog::Info("Plasma Profiler: stopped, {} frames kept in {} bytes.", static_cast<plUInt64>(m_Session->FrameCount()), static_cast<plUInt64>(m_Session->KeptBytes()));
+        plUiLog::Info("Plasma Profiler: stopped, {} frames kept in {} bytes.", static_cast<std::uint64_t>(m_Session->FrameCount()), static_cast<std::uint64_t>(m_Session->KeptBytes()));
       }
     }
 
@@ -200,8 +200,8 @@ namespace ppv
     if (m_SwapChain == plUiInvalidSwapChainId)
       return 1;
 
-    const auto frame = [&]() { return m_App.RenderFrame(m_SwapChain, m_Size, 1.0f, m_SnapshotInput, plMakeDelegate(&ViewerApp::OnFrame, this)).Succeeded(); };
-    const auto setLeft = [&](bool bDown, bool bPressed, bool bReleased, plUInt8 uiClicks)
+    const auto frame = [&]() { return m_App.RenderFrame(m_SwapChain, m_Size, 1.0f, m_SnapshotInput, std::bind_front(&ViewerApp::OnFrame, this)).Succeeded(); };
+    const auto setLeft = [&](bool bDown, bool bPressed, bool bReleased, std::uint8_t uiClicks)
     {
       m_SnapshotInput.m_ButtonDown[0] = m_SnapshotInput.m_bMouseDown = bDown;
       m_SnapshotInput.m_ButtonPressed[0] = m_SnapshotInput.m_bMousePressed = bPressed;
@@ -210,7 +210,7 @@ namespace ppv
     };
 
     // The first frames warm up pipelines and let layouts that depend on the previous frame settle.
-    const plVec2 vRest = m_SnapshotInput.m_vMousePos;
+    const plUiVec2 vRest = m_SnapshotInput.m_vMousePos;
     for (int i = 0; i < 3; ++i)
     {
       if (!frame())
@@ -229,10 +229,10 @@ namespace ppv
         ok = frame();
         m_SnapshotInput.m_Modifiers.m_bCtrl = g.ctrl;
         m_SnapshotInput.m_Modifiers.m_bShift = g.shift;
-        m_SnapshotInput.m_vWheel = plVec2(0.0f, g.wheel);
+        m_SnapshotInput.m_vWheel = plUiVec2(0.0f, g.wheel);
         m_SnapshotInput.m_fWheelDelta = g.wheel;
         ok = ok && frame();
-        m_SnapshotInput.m_vWheel.SetZero();
+        m_SnapshotInput.m_vWheel = plUiVec2::MakeZero();
         m_SnapshotInput.m_fWheelDelta = 0.0f;
         m_SnapshotInput.m_Modifiers = plUiModifiers();
         ok = ok && frame();
@@ -244,7 +244,7 @@ namespace ppv
       {
         m_SnapshotInput.m_vMousePos = g.from;
         ok = frame();
-        setLeft(true, true, false, static_cast<plUInt8>(click + 1));
+        setLeft(true, true, false, static_cast<std::uint8_t>(click + 1));
         ok = ok && frame();
         setLeft(true, false, false, 0);
         for (int step = 1; step <= 4 && ok && !(g.to == g.from); ++step)
@@ -271,15 +271,15 @@ namespace ppv
     plUiReadbackImage img;
     if (!backend.ReadbackSwapChain(m_SwapChain, img) || !WriteBmp(szPath, img))
     {
-      plLog::Error("Plasma Profiler: failed to write the snapshot '{}'.", szPath);
+      plUiLog::Error("Plasma Profiler: failed to write the snapshot '{}'.", szPath);
       return 1;
     }
-    plLog::Success("Plasma Profiler: wrote a {}x{} snapshot to '{}'.", img.m_uiWidth, img.m_uiHeight, szPath);
+    plUiLog::Success("Plasma Profiler: wrote a {}x{} snapshot to '{}'.", img.m_uiWidth, img.m_uiHeight, szPath);
 
     // a capture that was asked for and did not open fails the run, so scripts notice
     if (!options.openPath.empty() && !m_Session)
     {
-      plLog::Error("Plasma Profiler: the capture '{}' could not be opened.", options.openPath.c_str());
+      plUiLog::Error("Plasma Profiler: the capture '{}' could not be opened.", options.openPath.c_str());
       return 1;
     }
     return 0;
@@ -287,12 +287,12 @@ namespace ppv
 
   // --- helpers ---
 
-  void ViewerApp::Text(const plRectFloat& rect, std::string_view text, float fSize, const Color& color, plUiTextHAlign::Enum align, plUiFontSlot slot)
+  void ViewerApp::Text(const plUiRect& rect, std::string_view text, float fSize, const Color& color, plUiTextHAlign::Enum align, plUiFontSlot slot)
   {
     m_Ui.Label(slot, rect, SV(text), fSize, color, align);
   }
 
-  void ViewerApp::Mono(const plRectFloat& rect, std::string_view text, float fSize, const Color& color, plUiTextHAlign::Enum align)
+  void ViewerApp::Mono(const plUiRect& rect, std::string_view text, float fSize, const Color& color, plUiTextHAlign::Enum align)
   {
     m_Ui.Label(plUiFontSlot::Mono, rect, SV(text), fSize, color, align);
   }
@@ -304,33 +304,33 @@ namespace ppv
 
   bool ViewerApp::ToolButton(float& ref_x, float y, std::string_view label, plUiButtonStyle style, bool bDisabled, const char* szIcon)
   {
-    const float w = plMath::Ceil(TextWidth(label, 13.0f)) + 24.0f + (szIcon != nullptr ? 20.0f : 0.0f);
-    const plRectFloat rect(ref_x, y, w, 28.0f);
+    const float w = plUiMath::Ceil(TextWidth(label, 13.0f)) + 24.0f + (szIcon != nullptr ? 20.0f : 0.0f);
+    const plUiRect rect(ref_x, y, w, 28.0f);
     ref_x += w + 8.0f;
     return m_Ui.Button(m_Ui.GetId(SV(label)), rect, SV(label), style, szIcon, bDisabled);
   }
 
   bool ViewerApp::ToolButtonRight(float& ref_right, float y, std::string_view label, plUiButtonStyle style, bool bDisabled, const char* szIcon)
   {
-    const float w = plMath::Ceil(TextWidth(label, 13.0f)) + 24.0f + (szIcon != nullptr ? 20.0f : 0.0f);
+    const float w = plUiMath::Ceil(TextWidth(label, 13.0f)) + 24.0f + (szIcon != nullptr ? 20.0f : 0.0f);
     float x = ref_right - w;
     ref_right = x - 8.0f;
     return ToolButton(x, y, label, style, bDisabled, szIcon);
   }
 
-  void ViewerApp::Panel(const plRectFloat& rect)
+  void ViewerApp::Panel(const plUiRect& rect)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     b.AddRect(rect, m_Theme.m_Surface, plUiTheme::Slant(8.0f));
     b.AddRectOutline(rect, m_Theme.m_Line, 1.0f, plUiTheme::Slant(8.0f));
   }
 
-  void ViewerApp::EmptyState(const plRectFloat& rect, std::string_view title, std::string_view body)
+  void ViewerApp::EmptyState(const plUiRect& rect, std::string_view title, std::string_view body)
   {
     const float cy = rect.y + rect.height * 0.42f;
-    Text(plRectFloat(rect.x, cy - 14.0f, rect.width, 24.0f), title, 16.0f, m_Theme.m_Text, plUiTextHAlign::Center, plUiFontSlot::SemiBold);
-    const float w = plMath::Min(rect.width - 48.0f, 520.0f);
-    m_Ui.Label(plUiFontSlot::Body, plRectFloat(rect.x + (rect.width - w) * 0.5f, cy + 16.0f, w, 60.0f), SV(body), 13.0f, m_Theme.m_TextDim, plUiTextHAlign::Center, plUiTextVAlign::Top, true);
+    Text(plUiRect(rect.x, cy - 14.0f, rect.width, 24.0f), title, 16.0f, m_Theme.m_Text, plUiTextHAlign::Center, plUiFontSlot::SemiBold);
+    const float w = plUiMath::Min(rect.width - 48.0f, 520.0f);
+    m_Ui.Label(plUiFontSlot::Body, plUiRect(rect.x + (rect.width - w) * 0.5f, cy + 16.0f, w, 60.0f), SV(body), 13.0f, m_Theme.m_TextDim, plUiTextHAlign::Center, plUiTextVAlign::Top, true);
   }
 
   void ViewerApp::HoverCard(std::string_view title, std::string_view line1, std::string_view line2)
@@ -344,8 +344,8 @@ namespace ppv
   Color ViewerApp::NameShade(std::uint32_t nameId) const
   {
     const std::uint32_t h = (nameId * 2654435761u) >> 28; // 0..15
-    const plUInt8 level = static_cast<plUInt8>(50 + h * 3);
-    return Color(level, level, static_cast<plUInt8>(level + 4), 255);
+    const std::uint8_t level = static_cast<std::uint8_t>(50 + h * 3);
+    return Color(level, level, static_cast<std::uint8_t>(level + 4), 255);
   }
 
   std::string ViewerApp::ThreadLabel(std::uint64_t threadId) const
@@ -395,7 +395,7 @@ namespace ppv
     m_TlFolded.clear();
     m_uiBudgetChoice = 0;
     m_uiScopesOrderKey = 0;
-    m_uiLeakSelected = plInvalidIndex;
+    m_uiLeakSelected = plUiInvalidIndex;
     m_CountersHidden.clear();
     m_dCountersSpan = 0.0;
     m_fCountersScroll = 0.0f;
@@ -416,10 +416,10 @@ namespace ppv
   {
     plUiFileDialogDesc desc;
     desc.m_sTitle = bBaseline ? "Open the baseline capture" : "Open a capture";
-    desc.m_Filters = plMakeArrayPtr(kCaptureFilter);
-    plDynamicArray<plString> paths;
-    if (plUiPlatformShell::OpenFileDialog(m_App.GetWindow().GetNativeHandle(), desc, paths) && !paths.IsEmpty())
-      OpenFile(paths[0].GetData(), bBaseline);
+    desc.m_Filters = std::span(kCaptureFilter);
+    plUiArray<plUiString> paths;
+    if (plUiPlatformShell::OpenFileDialog(m_App.GetWindow().GetNativeHandle(), desc, paths) && !paths.empty())
+      OpenFile(paths[0].c_str(), bBaseline);
   }
 
   void ViewerApp::OpenFile(const std::string& path, bool bBaseline)
@@ -454,17 +454,17 @@ namespace ppv
     desc.m_sTitle = "Save the capture";
     desc.m_sDefaultExtension = "plprof";
     desc.m_sDefaultFileName = "Capture.plprof";
-    desc.m_Filters = plMakeArrayPtr(kCaptureFilter);
-    plString path;
+    desc.m_Filters = std::span(kCaptureFilter);
+    plUiString path;
     if (!plUiPlatformShell::SaveFileDialog(m_App.GetWindow().GetNativeHandle(), desc, path))
       return;
 
     std::string error;
-    if (m_Session->cap.Save(PathFromUtf8(path.GetData()), &error))
+    if (m_Session->cap.Save(PathFromUtf8(path.c_str()), &error))
     {
       m_Session->unsaved = false;
-      m_Session->path = PathFromUtf8(path.GetData());
-      AddRecent(path.GetData());
+      m_Session->path = PathFromUtf8(path.c_str());
+      AddRecent(path.c_str());
       Toast("Capture saved.", plUiToastKind::Success);
     }
     else
@@ -574,18 +574,18 @@ namespace ppv
       });
 
     static const plUiKey kPageKeys[] = {plUiKey::Key1, plUiKey::Key2, plUiKey::Key3, plUiKey::Key4, plUiKey::Key5, plUiKey::Key6, plUiKey::Key7, plUiKey::Key8, plUiKey::Key9, plUiKey::Key0};
-    plStringBuilder name, label;
-    for (plUInt32 i = 0; i < static_cast<plUInt32>(Page::Count); ++i)
+    std::string name, label;
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(Page::Count); ++i)
     {
-      name.SetFormat("page.{}", i);
-      label.SetFormat("Go to {}", kPageNames[i]);
+      name = std::format("page.{}", i);
+      label = std::format("Go to {}", kPageNames[i]);
       m_Actions.Add(name, label, plUiShortcut(kPageKeys[i]), [this, i] { m_Page = static_cast<Page>(i); });
     }
   }
 
   // --- frame ---
 
-  void ViewerApp::OnFrame(plUiContext& ref_ui, const plRectFloat& client)
+  void ViewerApp::OnFrame(plUiContext& ref_ui, const plUiRect& client)
   {
     plUiDrawBuilder& b = ref_ui.GetBuilder();
     b.SetGeometryFeather(1.0f);
@@ -607,26 +607,26 @@ namespace ppv
     ref_ui.ProcessShortcuts(m_Actions);
 
     b.AddRect(client, m_Theme.m_Field);
-    DrawTitleBar(plRectFloat(0, 0, client.width, kTitleHeight));
+    DrawTitleBar(plUiRect(0, 0, client.width, kTitleHeight));
 
     float top = kTitleHeight;
     const float bottom = client.height - kStatusHeight;
     if (!m_Session)
-      DrawStartPage(plRectFloat(0, top, client.width, bottom - top));
+      DrawStartPage(plUiRect(0, top, client.width, bottom - top));
     else
     {
       if (bHasFrames)
       {
-        DrawRibbon(plRectFloat(0, top, client.width, kRibbonHeight));
+        DrawRibbon(plUiRect(0, top, client.width, kRibbonHeight));
         top += kRibbonHeight;
-        DrawLedger(plRectFloat(0, top, client.width, kLedgerHeight));
+        DrawLedger(plUiRect(0, top, client.width, kLedgerHeight));
         top += kLedgerHeight;
       }
 
-      DrawRail(plRectFloat(0, top, kRailWidth, bottom - top));
+      DrawRail(plUiRect(0, top, kRailWidth, bottom - top));
 
-      const plRectFloat rest(kRailWidth, top, client.width - kRailWidth, bottom - top);
-      plRectFloat pageRect, inspectorRect;
+      const plUiRect rest(kRailWidth, top, client.width - kRailWidth, bottom - top);
+      plUiRect pageRect, inspectorRect;
       float split = rest.width - m_fInspectorWidth;
       ref_ui.Splitter(ref_ui.GetId("InspectorSplit"), rest, true, split, 420.0f, 260.0f, pageRect, inspectorRect, rest.width - 340.0f);
       m_fInspectorWidth = rest.width - split;
@@ -640,7 +640,7 @@ namespace ppv
       b.PopClip();
     }
 
-    DrawStatusBar(plRectFloat(0, bottom, client.width, kStatusHeight));
+    DrawStatusBar(plUiRect(0, bottom, client.width, kStatusHeight));
     DrawOverlays(client);
 
     // A live session keeps drawing while frames arrive; the network thread wakes the loop as well.
@@ -648,7 +648,7 @@ namespace ppv
       ref_ui.RequestRedraw(0.25f);
   }
 
-  void ViewerApp::DrawPage(const plRectFloat& rect)
+  void ViewerApp::DrawPage(const plUiRect& rect)
   {
     if (m_Session->FrameCount() == 0)
     {
@@ -694,7 +694,7 @@ namespace ppv
     }
   }
 
-  void ViewerApp::DrawTitleBar(const plRectFloat& rect)
+  void ViewerApp::DrawTitleBar(const plUiRect& rect)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
@@ -702,11 +702,11 @@ namespace ppv
     m_Ui.HLine(rect.x, rect.y + rect.height - 1.0f, rect.width, T.m_Line);
 
     // brand mark: a slanted cyan tile with a frame-time trace
-    const plRectFloat mark(14.0f, rect.y + 12.0f, 20.0f, 20.0f);
+    const plUiRect mark(14.0f, rect.y + 12.0f, 20.0f, 20.0f);
     b.AddRect(mark, T.m_Accent, plUiTheme::Slant(7.0f));
-    const plVec2 trace[] = {plVec2(mark.x + 4.0f, mark.y + 13.0f), plVec2(mark.x + 8.0f, mark.y + 13.0f), plVec2(mark.x + 10.5f, mark.y + 6.0f), plVec2(mark.x + 13.0f, mark.y + 13.0f), plVec2(mark.x + 16.0f, mark.y + 13.0f)};
-    b.AddPolyline(plMakeArrayPtr(trace), T.m_OnAccent, 1.6f);
-    Text(plRectFloat(42.0f, rect.y, 120.0f, rect.height), "Plasma Profiler", 13.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    const plUiVec2 trace[] = {plUiVec2(mark.x + 4.0f, mark.y + 13.0f), plUiVec2(mark.x + 8.0f, mark.y + 13.0f), plUiVec2(mark.x + 10.5f, mark.y + 6.0f), plUiVec2(mark.x + 13.0f, mark.y + 13.0f), plUiVec2(mark.x + 16.0f, mark.y + 13.0f)};
+    b.AddPolyline(std::span(trace), T.m_OnAccent, 1.6f);
+    Text(plUiRect(42.0f, rect.y, 120.0f, rect.height), "Plasma Profiler", 13.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
 
     float x = 42.0f + TextWidth("Plasma Profiler", 13.5f, plUiFontSlot::SemiBold) + 14.0f;
     float right = rect.width - 12.0f;
@@ -715,7 +715,7 @@ namespace ppv
     // right side, from the edge inwards
     {
       const float w = m_Ui.MeasureKeyHint("Ctrl+K") + 16.0f;
-      const plRectFloat hint(right - w, by, w, 28.0f);
+      const plUiRect hint(right - w, by, w, 28.0f);
       bool hovered = false;
       if (m_Ui.ButtonBehavior(m_Ui.GetId("PaletteHint"), hint, &hovered))
         m_Palette.Open();
@@ -744,7 +744,7 @@ namespace ppv
     const bool bConnected = s.State() == LiveState::Connected;
     if (s.IsLive())
     {
-      m_Ui.Separator(plRectFloat(right - 2.0f, by + 4.0f, 1.0f, 20.0f), true);
+      m_Ui.Separator(plUiRect(right - 2.0f, by + 4.0f, 1.0f, 20.0f), true);
       right -= 12.0f;
 
       if (ToolButtonRight(right, by, "Bookmark", plUiButtonStyle::Quiet, !bConnected || !s.capturing))
@@ -770,25 +770,25 @@ namespace ppv
         m_Ui.SetTooltip("Pausing only freezes what you look at. Frames keep arriving.");
       }
 
-      plUInt32 detail = static_cast<plUInt32>(s.detail);
-      const plRectFloat seg(right - 252.0f, by, 252.0f, 28.0f);
-      if (m_Ui.Segmented(m_Ui.GetId("Detail"), seg, plMakeArrayPtr(kDetailNames), detail))
+      std::uint32_t detail = static_cast<std::uint32_t>(s.detail);
+      const plUiRect seg(right - 252.0f, by, 252.0f, 28.0f);
+      if (m_Ui.Segmented(m_Ui.GetId("Detail"), seg, std::span(kDetailNames), detail))
         s.SetDetail(static_cast<pprf::Detail>(detail));
       right = seg.x - 12.0f;
     }
 
     // capture name and what it is
-    m_Ui.Separator(plRectFloat(x - 7.0f, rect.y + 12.0f, 1.0f, 20.0f), true);
+    m_Ui.Separator(plUiRect(x - 7.0f, rect.y + 12.0f, 1.0f, 20.0f), true);
     x += 6.0f;
     if (s.IsLive())
     {
       const Color dot = s.State() == LiveState::Failed ? T.m_Error : s.capturing ? T.m_Success : T.m_Warning;
-      b.AddRect(plRectFloat(x, rect.y + 18.0f, 8.0f, 8.0f), dot, 4.0f);
+      b.AddRect(plUiRect(x, rect.y + 18.0f, 8.0f, 8.0f), dot, 4.0f);
       x += 14.0f;
     }
 
-    const float titleW = plMath::Min(TextWidth(s.title, 13.0f, plUiFontSlot::SemiBold), plMath::Max(40.0f, right - x - 20.0f));
-    Text(plRectFloat(x, rect.y, titleW, rect.height), s.title, 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    const float titleW = plUiMath::Min(TextWidth(s.title, 13.0f, plUiFontSlot::SemiBold), plUiMath::Max(40.0f, right - x - 20.0f));
+    Text(plUiRect(x, rect.y, titleW, rect.height), s.title, 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
     x += titleW + 12.0f;
 
     std::string sub;
@@ -806,13 +806,13 @@ namespace ppv
     }
     if (right - x > 60.0f)
     {
-      plStringBuilder elided;
+      plUiString elided;
       m_Ui.ElideText(plUiFontSlot::Body, SV(sub), 12.5f, right - x, elided);
-      m_Ui.Label(plUiFontSlot::Body, plRectFloat(x, rect.y, right - x, rect.height), elided, 12.5f, T.m_TextDim);
+      m_Ui.Label(plUiFontSlot::Body, plUiRect(x, rect.y, right - x, rect.height), elided, 12.5f, T.m_TextDim);
     }
   }
 
-  void ViewerApp::DrawRail(const plRectFloat& rect)
+  void ViewerApp::DrawRail(const plUiRect& rect)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
@@ -848,16 +848,16 @@ namespace ppv
     }
 
     float y = rect.y + 10.0f;
-    for (plUInt32 i = 0; i < static_cast<plUInt32>(Page::Count); ++i)
+    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(Page::Count); ++i)
     {
       // a gap before the pages that are not about frame time
-      if (i == static_cast<plUInt32>(Page::Memory) || i == static_cast<plUInt32>(Page::Compare))
+      if (i == static_cast<std::uint32_t>(Page::Memory) || i == static_cast<std::uint32_t>(Page::Compare))
       {
         m_Ui.HLine(rect.x + 14.0f, y + 5.0f, rect.width - 28.0f, T.m_Line);
         y += 11.0f;
       }
 
-      const plRectFloat item(rect.x + 8.0f, y, rect.width - 16.0f, 30.0f);
+      const plUiRect item(rect.x + 8.0f, y, rect.width - 16.0f, 30.0f);
       const bool selected = m_Page == static_cast<Page>(i);
       bool hovered = false;
       if (m_Ui.ButtonBehavior(m_Ui.GetId(kPageNames[i]), item, &hovered))
@@ -866,28 +866,28 @@ namespace ppv
       if (selected)
       {
         b.AddRect(item, T.m_Raised, plUiTheme::Slant(6.0f));
-        b.AddRect(plRectFloat(item.x, item.y + 7.0f, 3.0f, item.height - 14.0f), T.m_Accent, 1.5f);
+        b.AddRect(plUiRect(item.x, item.y + 7.0f, 3.0f, item.height - 14.0f), T.m_Accent, 1.5f);
       }
       else if (hovered)
         b.AddRect(item, T.m_RowHover, plUiTheme::Slant(6.0f));
 
-      Text(plRectFloat(item.x + 14.0f, item.y, item.width - 20.0f, item.height), kPageNames[i], 13.0f, selected ? T.m_Text : T.m_TextDim, plUiTextHAlign::Left, selected ? plUiFontSlot::SemiBold : plUiFontSlot::Body);
+      Text(plUiRect(item.x + 14.0f, item.y, item.width - 20.0f, item.height), kPageNames[i], 13.0f, selected ? T.m_Text : T.m_TextDim, plUiTextHAlign::Left, selected ? plUiFontSlot::SemiBold : plUiFontSlot::Body);
       if (!counts[i].empty())
-        Mono(plRectFloat(item.x, item.y, item.width - 10.0f, item.height), counts[i], 11.5f, alert[i] ? T.m_Error : T.m_TextFaint, plUiTextHAlign::Right);
+        Mono(plUiRect(item.x, item.y, item.width - 10.0f, item.height), counts[i], 11.5f, alert[i] ? T.m_Error : T.m_TextFaint, plUiTextHAlign::Right);
 
-      plStringBuilder key;
-      key.SetFormat("{}", (i + 1) % 10);
+      std::string key;
+      key = std::format("{}", (i + 1) % 10);
       if (hovered && counts[i].empty())
         m_Ui.KeyHint(item.x + item.width - 26.0f, item.y + 15.0f, key);
       y += 32.0f;
     }
   }
 
-  void ViewerApp::DrawStatusBar(const plRectFloat& rect)
+  void ViewerApp::DrawStatusBar(const plUiRect& rect)
   {
     std::string left, frames, memory, symbols, detail, selection;
-    plHybridArray<plUiStatusSegment, 8> segments;
-    plInt32 modulesIndex = -1;
+    plUiSmallArray<plUiStatusSegment, 8> segments;
+    std::int32_t modulesIndex = -1;
 
     if (!m_Session)
       left = "No capture open";
@@ -926,79 +926,79 @@ namespace ppv
     plUiStatusSegment seg;
     seg.m_sText = SV(left);
     seg.m_bAccent = m_Session && m_Session->IsLive() && m_Session->capturing;
-    segments.PushBack(seg);
+    segments.push_back(seg);
     if (!selection.empty())
     {
       seg = plUiStatusSegment();
       seg.m_sText = SV(selection);
-      segments.PushBack(seg);
+      segments.push_back(seg);
     }
     if (m_Session)
     {
       seg = plUiStatusSegment();
       seg.m_bRightAligned = true;
       seg.m_sText = SV(detail);
-      segments.PushBack(seg);
+      segments.push_back(seg);
       seg.m_sText = SV(symbols);
       seg.m_bClickable = true;
       seg.m_sTooltip = "Show the modules and how many addresses have names";
-      modulesIndex = static_cast<plInt32>(segments.GetCount());
-      segments.PushBack(seg);
+      modulesIndex = static_cast<std::int32_t>(segments.size());
+      segments.push_back(seg);
       if (!memory.empty())
       {
         seg = plUiStatusSegment();
         seg.m_bRightAligned = true;
         seg.m_sText = SV(memory);
-        segments.PushBack(seg);
+        segments.push_back(seg);
       }
     }
 
-    const plInt32 clicked = m_Ui.StatusBar(rect, segments.GetArrayPtr());
+    const std::int32_t clicked = m_Ui.StatusBar(rect, plUiSpan<const plUiStatusSegment>(segments.data(), segments.size()));
     if (clicked >= 0 && clicked == modulesIndex)
       m_bModulesOpen = true;
   }
 
-  void ViewerApp::DrawOverlays(const plRectFloat& client)
+  void ViewerApp::DrawOverlays(const plUiRect& client)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
 
     if (m_bHoverCard && !m_Ui.IsAnyPopupOpen())
     {
-      const float w = plMath::Max(plMath::Max(TextWidth(m_sHoverTitle, 12.5f, plUiFontSlot::SemiBold), TextWidth(m_sHoverLine1, 12.0f)), TextWidth(m_sHoverLine2, 12.0f)) + 22.0f;
+      const float w = plUiMath::Max(plUiMath::Max(TextWidth(m_sHoverTitle, 12.5f, plUiFontSlot::SemiBold), TextWidth(m_sHoverLine1, 12.0f)), TextWidth(m_sHoverLine2, 12.0f)) + 22.0f;
       const float h = 12.0f + 18.0f + (m_sHoverLine1.empty() ? 0.0f : 17.0f) + (m_sHoverLine2.empty() ? 0.0f : 17.0f);
-      const plVec2 mouse = m_Ui.GetInput().m_vMousePos;
-      plRectFloat card(mouse.x + 14.0f, mouse.y + 18.0f, w, h);
+      const plUiVec2 mouse = m_Ui.GetInput().m_vMousePos;
+      plUiRect card(mouse.x + 14.0f, mouse.y + 18.0f, w, h);
       if (card.x + card.width > client.width - 6.0f)
         card.x = mouse.x - 10.0f - card.width;
       if (card.y + card.height > client.height - 6.0f)
         card.y = mouse.y - 10.0f - card.height;
-      card.x = plMath::Max(card.x, 6.0f);
+      card.x = plUiMath::Max(card.x, 6.0f);
 
-      b.AddShadow(card, T.m_Shadow, 14.0f, plVec2(0.0f, 4.0f), plUiTheme::Slant(6.0f));
+      b.AddShadow(card, T.m_Shadow, 14.0f, plUiVec2(0.0f, 4.0f), plUiTheme::Slant(6.0f));
       b.AddRect(card, T.m_Raised, plUiTheme::Slant(6.0f));
       b.AddRectOutline(card, T.m_LineStrong, 1.0f, plUiTheme::Slant(6.0f));
       float y = card.y + 6.0f;
-      Text(plRectFloat(card.x + 11.0f, y, w, 18.0f), m_sHoverTitle, 12.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+      Text(plUiRect(card.x + 11.0f, y, w, 18.0f), m_sHoverTitle, 12.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
       y += 18.0f;
       if (!m_sHoverLine1.empty())
       {
-        Text(plRectFloat(card.x + 11.0f, y, w, 17.0f), m_sHoverLine1, 12.0f, T.m_TextDim);
+        Text(plUiRect(card.x + 11.0f, y, w, 17.0f), m_sHoverLine1, 12.0f, T.m_TextDim);
         y += 17.0f;
       }
       if (!m_sHoverLine2.empty())
-        Text(plRectFloat(card.x + 11.0f, y, w, 17.0f), m_sHoverLine2, 12.0f, T.m_TextDim);
+        Text(plUiRect(card.x + 11.0f, y, w, 17.0f), m_sHoverLine2, 12.0f, T.m_TextDim);
     }
 
-    m_Toasts.Draw(m_Ui, plRectFloat(0, 0, client.width, client.height - kStatusHeight));
+    m_Toasts.Draw(m_Ui, plUiRect(0, 0, client.width, client.height - kStatusHeight));
 
     // modules and symbols
     if (m_Session && m_Ui.BeginSideSheet(m_Ui.GetId("ModulesSheet"), "Modules and symbols", 520.0f, &m_bModulesOpen, 0.0f))
     {
       const pprf::Capture& cap = m_Session->cap;
-      const plRectFloat body = plUiLayout::Inset(m_Ui.GetPopupContentRect(), 16.0f, 12.0f);
+      const plUiRect body = plUiLayout::Inset(m_Ui.GetPopupContentRect(), 16.0f, 12.0f);
       const std::string summary = FmtCount(cap.GetSymbolCount()) + " addresses have names, from " + FmtCount(cap.GetStackCount()) + " call stacks. Names come from the application: it resolves the addresses the viewer asks for.";
-      m_Ui.Label(plUiFontSlot::Body, plRectFloat(body.x, body.y, body.width, 40.0f), SV(summary), 12.5f, T.m_TextDim, plUiTextHAlign::Left, plUiTextVAlign::Top, true);
+      m_Ui.Label(plUiFontSlot::Body, plUiRect(body.x, body.y, body.width, 40.0f), SV(summary), 12.5f, T.m_TextDim, plUiTextHAlign::Left, plUiTextVAlign::Top, true);
 
       static const plUiTableColumn kColumns[] = {
         {"MODULE", 140.0f, 80.0f, plUiTextHAlign::Left, false, true},
@@ -1007,9 +1007,9 @@ namespace ppv
         {"DEBUG FILE", 110.0f, 60.0f, plUiTextHAlign::Left, false, false},
       };
       const auto& modules = cap.GetModules();
-      const plRectFloat tableRect(body.x, body.y + 48.0f, body.width, body.height - 48.0f);
-      plUiTable::Draw(m_Ui, m_Ui.GetId("ModulesTable"), tableRect, plMakeArrayPtr(kColumns), static_cast<plUInt32>(modules.size()), m_ModulesTable,
-        [&](plUInt32 row, plUInt32 column, const plRectFloat&, plUiTableCellContext& ctx)
+      const plUiRect tableRect(body.x, body.y + 48.0f, body.width, body.height - 48.0f);
+      plUiTable::Draw(m_Ui, m_Ui.GetId("ModulesTable"), tableRect, std::span(kColumns), static_cast<std::uint32_t>(modules.size()), m_ModulesTable,
+        [&](std::uint32_t row, std::uint32_t column, const plUiRect&, plUiTableCellContext& ctx)
         {
           const pprf::Module& m = modules[row];
           char text[48];
@@ -1030,30 +1030,30 @@ namespace ppv
           }
         });
       if (modules.empty())
-        Text(plRectFloat(tableRect.x, tableRect.y + 40.0f, tableRect.width, 20.0f), "The capture lists no modules.", 12.5f, T.m_TextDim, plUiTextHAlign::Center);
+        Text(plUiRect(tableRect.x, tableRect.y + 40.0f, tableRect.width, 20.0f), "The capture lists no modules.", 12.5f, T.m_TextDim, plUiTextHAlign::Center);
       m_Ui.EndSideSheet();
     }
 
     plUiCommandPalette::Draw(m_Ui, m_Ui.GetId("Palette"), m_Palette, m_Actions, "Search commands");
 
     if (m_Ui.ShowInputDialog(m_ConnectDialog) == plUiMessageBoxResult::Ok)
-      ConnectTo(m_ConnectDialog.m_sText.GetData());
+      ConnectTo(m_ConnectDialog.m_sText.c_str());
 
     if (m_Ui.ShowInputDialog(m_BudgetDialog) == plUiMessageBoxResult::Ok && m_Session)
     {
-      const double ms = atof(m_BudgetDialog.m_sText.GetData());
+      const double ms = atof(m_BudgetDialog.m_sText.c_str());
       if (ms >= 0.1 && ms <= 1000.0)
       {
         m_Session->budgetOverrideMs = ms;
-        m_uiBudgetChoice = plInvalidIndex;
+        m_uiBudgetChoice = plUiInvalidIndex;
       }
       else
         Toast("The budget has to be between 0.1 and 1000 ms.", plUiToastKind::Warning);
     }
 
-    if (m_Ui.ShowInputDialog(m_BookmarkDialog) == plUiMessageBoxResult::Ok && m_Session && !m_BookmarkDialog.m_sText.IsEmpty())
+    if (m_Ui.ShowInputDialog(m_BookmarkDialog) == plUiMessageBoxResult::Ok && m_Session && !m_BookmarkDialog.m_sText.empty())
     {
-      m_Session->Bookmark(m_BookmarkDialog.m_sText.GetData());
+      m_Session->Bookmark(m_BookmarkDialog.m_sText.c_str());
       Toast("Bookmark sent. It appears under Markers when the application stores it.");
     }
 

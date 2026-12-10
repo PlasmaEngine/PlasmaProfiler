@@ -12,9 +12,9 @@ namespace ppv
     constexpr std::size_t kMaxCalls = 300;
     constexpr std::size_t kMaxFramesForCalls = 4000;
 
-    plStringView SV(std::string_view s)
+    plUiStringView SV(std::string_view s)
     {
-      return plStringView(s.data(), static_cast<plUInt32>(s.size()));
+      return plUiStringView(s.data(), static_cast<std::uint32_t>(s.size()));
     }
 
     struct NameTime
@@ -47,7 +47,7 @@ namespace ppv
     }
   } // namespace
 
-  void ViewerApp::DrawInspector(const plRectFloat& rect)
+  void ViewerApp::DrawInspector(const plUiRect& rect)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
@@ -65,14 +65,14 @@ namespace ppv
 
     const auto caption = [&](std::string_view text)
     {
-      Text(plRectFloat(x, y, w, 14.0f), text, 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+      Text(plUiRect(x, y, w, 14.0f), text, 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
       y += 18.0f;
     };
     const auto title = [&](std::string_view text)
     {
-      plStringBuilder elided;
+      plUiString elided;
       m_Ui.ElideText(plUiFontSlot::SemiBold, SV(text), 15.5f, w, elided);
-      m_Ui.Label(plUiFontSlot::SemiBold, plRectFloat(x, y, w, 22.0f), elided, 15.5f, T.m_Text);
+      m_Ui.Label(plUiFontSlot::SemiBold, plUiRect(x, y, w, 22.0f), elided, 15.5f, T.m_Text);
       y += 28.0f;
     };
     // two facts per row
@@ -80,7 +80,7 @@ namespace ppv
     const auto fact = [&](std::string_view label, const std::string& value)
     {
       const float cw = (w - 12.0f) * 0.5f;
-      m_Ui.Fact(plRectFloat(x + static_cast<float>(factColumn) * (cw + 12.0f), y, cw, 38.0f), SV(label), SV(value));
+      m_Ui.Fact(plUiRect(x + static_cast<float>(factColumn) * (cw + 12.0f), y, cw, 38.0f), SV(label), SV(value));
       if (++factColumn == 2)
       {
         factColumn = 0;
@@ -126,11 +126,11 @@ namespace ppv
       if (stats.gpuMs > 0)
       {
         const float share = static_cast<float>(gpuRow->totalMs / frameCount / stats.gpuMs);
-        Text(plRectFloat(x, y, w, 16.0f), FmtPct(share) + " of the GPU frame, in " + rangeText, 12.0f, T.m_TextDim);
+        Text(plUiRect(x, y, w, 16.0f), FmtPct(share) + " of the GPU frame, in " + rangeText, 12.0f, T.m_TextDim);
         y += 20.0f;
         const float fractions[] = {std::clamp(share, 0.0f, 1.0f)};
         const Color colors[] = {T.m_Accent};
-        m_Ui.Meter(plRectFloat(x, y, w, 8.0f), plMakeArrayPtr(fractions), plMakeArrayPtr(colors));
+        m_Ui.Meter(plUiRect(x, y, w, 8.0f), std::span(fractions), std::span(colors));
       }
       return;
     }
@@ -188,8 +188,8 @@ namespace ppv
       const std::vector<std::uint32_t>& threads = stats.tree[0].children;
       plUiTableStyle style;
       style.m_fRowHeight = 24.0f;
-      plUiTable::Draw(m_Ui, m_Ui.GetId("InspectorThreads"), plRectFloat(x, y, w, rect.y + rect.height - y - 46.0f), plMakeArrayPtr(kColumns), static_cast<plUInt32>(threads.size()), m_InspectorTable,
-        [&](plUInt32 r, plUInt32 column, const plRectFloat&, plUiTableCellContext& ctx)
+      plUiTable::Draw(m_Ui, m_Ui.GetId("InspectorThreads"), plUiRect(x, y, w, rect.y + rect.height - y - 46.0f), std::span(kColumns), static_cast<std::uint32_t>(threads.size()), m_InspectorTable,
+        [&](std::uint32_t r, std::uint32_t column, const plUiRect&, plUiTableCellContext& ctx)
         {
           const TreeNode& node = stats.tree[threads[r]];
           if (column == 0)
@@ -212,7 +212,7 @@ namespace ppv
           }
         },
         style);
-      m_Ui.Label(plUiFontSlot::Body, plRectFloat(x, rect.y + rect.height - 40.0f, w, 34.0f), "Click a scope in the timeline, the ledger or a table to inspect it.", 12.0f, T.m_TextFaint, plUiTextHAlign::Left, plUiTextVAlign::Top, true);
+      m_Ui.Label(plUiFontSlot::Body, plUiRect(x, rect.y + rect.height - 40.0f, w, 34.0f), "Click a scope in the timeline, the ledger or a table to inspect it.", 12.0f, T.m_TextFaint, plUiTextHAlign::Left, plUiTextVAlign::Top, true);
       return;
     }
 
@@ -255,12 +255,12 @@ namespace ppv
     }
 
     static const plUiTabItem kTabs[] = {{"Calls into"}, {"Called from"}, {"Single calls"}};
-    m_uiInspectorTab = std::min<plUInt32>(m_uiInspectorTab, 2);
-    plUInt32 closed = plInvalidIndex;
-    if (m_Ui.TabBar(m_Ui.GetId("InspectorTabs"), plRectFloat(x, y, w, 30.0f), plMakeArrayPtr(kTabs), m_uiInspectorTab, closed))
+    m_uiInspectorTab = std::min<std::uint32_t>(m_uiInspectorTab, 2);
+    std::uint32_t closed = plUiInvalidIndex;
+    if (m_Ui.TabBar(m_Ui.GetId("InspectorTabs"), plUiRect(x, y, w, 30.0f), std::span(kTabs), m_uiInspectorTab, closed))
       m_InspectorTable.ClearSelection();
     y += 36.0f;
-    const plRectFloat tableRect(x, y, w, rect.y + rect.height - y - 12.0f);
+    const plUiRect tableRect(x, y, w, rect.y + rect.height - y - 12.0f);
     if (tableRect.height < 60.0f)
       return;
 
@@ -298,8 +298,8 @@ namespace ppv
         {"SHARE", 60.0f, 44.0f, plUiTextHAlign::Right, false, false},
       };
       const double total = std::max(row->totalMs, 1e-9);
-      const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("InspectorRelations"), tableRect, plMakeArrayPtr(kColumns), static_cast<plUInt32>(list.size()), m_InspectorTable,
-        [&](plUInt32 r, plUInt32 column, const plRectFloat&, plUiTableCellContext& ctx)
+      const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("InspectorRelations"), tableRect, std::span(kColumns), static_cast<std::uint32_t>(list.size()), m_InspectorTable,
+        [&](std::uint32_t r, std::uint32_t column, const plUiRect&, plUiTableCellContext& ctx)
         {
           const NameTime& n = list[r];
           if (column == 0)
@@ -317,28 +317,28 @@ namespace ppv
             ctx.TextDim(SV(FmtPct(n.ms / total)));
         },
         style);
-      if (result.m_uiActivatedRow != plInvalidIndex || result.m_bSelectionChanged)
+      if (result.m_uiActivatedRow != plUiInvalidIndex || result.m_bSelectionChanged)
       {
-        plDynamicArray<plUInt32> rows;
+        plUiArray<std::uint32_t> rows;
         m_InspectorTable.GetSelectedRows(rows);
-        const plUInt32 picked = result.m_uiActivatedRow != plInvalidIndex ? result.m_uiActivatedRow : (rows.IsEmpty() ? plInvalidIndex : rows[0]);
-        if (result.m_uiActivatedRow != plInvalidIndex && picked < list.size() && list[picked].nameId != 0 && (list[picked].nameId & 0x80000000u) == 0)
+        const std::uint32_t picked = result.m_uiActivatedRow != plUiInvalidIndex ? result.m_uiActivatedRow : (rows.empty() ? plUiInvalidIndex : rows[0]);
+        if (result.m_uiActivatedRow != plUiInvalidIndex && picked < list.size() && list[picked].nameId != 0 && (list[picked].nameId & 0x80000000u) == 0)
         {
           SelectScope(list[picked].nameId);
           m_InspectorTable.ClearSelection();
         }
       }
       if (list.empty())
-        Text(plRectFloat(tableRect.x, tableRect.y + 44.0f, tableRect.width, 20.0f), m_uiInspectorTab == 0 ? "It calls no other scopes." : "Nothing calls it.", 12.5f, T.m_TextDim, plUiTextHAlign::Center);
+        Text(plUiRect(tableRect.x, tableRect.y + 44.0f, tableRect.width, 20.0f), m_uiInspectorTab == 0 ? "It calls no other scopes." : "Nothing calls it.", 12.5f, T.m_TextDim, plUiTextHAlign::Center);
       else
-        Text(plRectFloat(x, rect.y + rect.height - 14.0f, w, 12.0f), "", 10.0f, T.m_TextFaint);
+        Text(plUiRect(x, rect.y + rect.height - 14.0f, w, 12.0f), "", 10.0f, T.m_TextFaint);
       return;
     }
 
     // single calls, longest first
     if (s.SelectedFrames() > kMaxFramesForCalls)
     {
-      m_Ui.Label(plUiFontSlot::Body, plRectFloat(tableRect.x, tableRect.y + 12.0f, tableRect.width, 60.0f), "Select fewer frames to list single calls.", 12.5f, T.m_TextDim, plUiTextHAlign::Center, plUiTextVAlign::Top, true);
+      m_Ui.Label(plUiFontSlot::Body, plUiRect(tableRect.x, tableRect.y + 12.0f, tableRect.width, 60.0f), "Select fewer frames to list single calls.", 12.5f, T.m_TextDim, plUiTextHAlign::Center, plUiTextVAlign::Top, true);
       return;
     }
     std::vector<Call> calls;
@@ -363,8 +363,8 @@ namespace ppv
       {"TOOK", 80.0f, 56.0f, plUiTextHAlign::Right, false, false},
     };
     const double longest = calls.empty() ? 1.0 : std::max<double>(calls[0].durationUs, 1.0);
-    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("InspectorCalls"), tableRect, plMakeArrayPtr(kCallColumns), static_cast<plUInt32>(calls.size()), m_InspectorTable,
-      [&](plUInt32 r, plUInt32 column, const plRectFloat& cell, plUiTableCellContext& ctx)
+    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("InspectorCalls"), tableRect, std::span(kCallColumns), static_cast<std::uint32_t>(calls.size()), m_InspectorTable,
+      [&](std::uint32_t r, std::uint32_t column, const plUiRect& cell, plUiTableCellContext& ctx)
       {
         const Call& c = calls[r];
         if (column == 0)
@@ -375,21 +375,21 @@ namespace ppv
         {
           // a faint bar behind the number compares the calls at a glance
           const float bw = (cell.width - 8.0f) * static_cast<float>(c.durationUs / longest);
-          ctx.GetBuilder().AddRect(plRectFloat(cell.x + cell.width - 4.0f - bw, cell.y + 4.0f, bw, cell.height - 8.0f), plUiTheme::Mix(T.m_Surface, T.m_Accent, 0.25f), 2.0f);
+          ctx.GetBuilder().AddRect(plUiRect(cell.x + cell.width - 4.0f - bw, cell.y + 4.0f, bw, cell.height - 8.0f), plUiTheme::Mix(T.m_Surface, T.m_Accent, 0.25f), 2.0f);
           ctx.Text(SV(FmtMs(c.durationUs / 1000.0)));
         }
       },
       style);
-    if (result.m_bSelectionChanged || result.m_uiActivatedRow != plInvalidIndex)
+    if (result.m_bSelectionChanged || result.m_uiActivatedRow != plUiInvalidIndex)
     {
-      plDynamicArray<plUInt32> rows;
+      plUiArray<std::uint32_t> rows;
       m_InspectorTable.GetSelectedRows(rows);
-      if (!rows.IsEmpty() && rows[0] < calls.size())
+      if (!rows.empty() && rows[0] < calls.size())
       {
         // show the call: select its frame and mark it in the timeline
         const Call c = calls[rows[0]];
         const std::uint32_t nameId = row->nameId;
-        if (c.slot < s.selFirst || c.slot > s.selLast || result.m_uiActivatedRow != plInvalidIndex)
+        if (c.slot < s.selFirst || c.slot > s.selLast || result.m_uiActivatedRow != plUiInvalidIndex)
           s.Select(c.slot, c.slot);
         s.follow = false;
         s.selName = nameId;
@@ -397,7 +397,7 @@ namespace ppv
         m_SelInstance.threadId = c.threadId;
         m_SelInstance.index = c.index;
         m_SelInstance.gpu = false;
-        if (result.m_uiActivatedRow != plInvalidIndex)
+        if (result.m_uiActivatedRow != plUiInvalidIndex)
           m_Page = Page::Timeline;
       }
     }

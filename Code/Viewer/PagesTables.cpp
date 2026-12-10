@@ -11,22 +11,22 @@ namespace ppv
     constexpr float kPad = 12.0f;
     constexpr float kToolbar = 48.0f;
 
-    plStringView SV(std::string_view s)
+    plUiStringView SV(std::string_view s)
     {
-      return plStringView(s.data(), static_cast<plUInt32>(s.size()));
+      return plUiStringView(s.data(), static_cast<std::uint32_t>(s.size()));
     }
 
-    plUInt32 FirstSelected(const plUiTableState& table)
+    std::uint32_t FirstSelected(const plUiTableState& table)
     {
-      plDynamicArray<plUInt32> rows;
+      plUiArray<std::uint32_t> rows;
       table.GetSelectedRows(rows);
-      return rows.IsEmpty() ? plInvalidIndex : rows[0];
+      return rows.empty() ? plUiInvalidIndex : rows[0];
     }
 
     /// Makes the table show 'row' as its selection (or none), so the highlight follows what is selected elsewhere.
-    void SyncSelection(plUiTableState& table, plUInt32 row)
+    void SyncSelection(plUiTableState& table, std::uint32_t row)
     {
-      if (row == plInvalidIndex)
+      if (row == plUiInvalidIndex)
       {
         if (table.GetSelectionCount() != 0)
           table.ClearSelection();
@@ -55,13 +55,13 @@ namespace ppv
     /// A horizontal bar with a percentage after it, for share columns.
     void ShareCell(plUiTableCellContext& ctx, double fraction, const Color& color)
     {
-      const plRectFloat content = ctx.GetContentRect();
-      const float barMax = plMath::Max(content.width - 46.0f, 10.0f);
+      const plUiRect content = ctx.GetContentRect();
+      const float barMax = plUiMath::Max(content.width - 46.0f, 10.0f);
       const float w = barMax * static_cast<float>(std::clamp(fraction, 0.0, 1.0));
-      ctx.GetBuilder().AddRect(plRectFloat(content.x, content.y + content.height * 0.5f - 3.0f, barMax, 6.0f), ctx.GetTheme().m_Line, 3.0f);
+      ctx.GetBuilder().AddRect(plUiRect(content.x, content.y + content.height * 0.5f - 3.0f, barMax, 6.0f), ctx.GetTheme().m_Line, 3.0f);
       if (w > 0.5f)
-        ctx.GetBuilder().AddRect(plRectFloat(content.x, content.y + content.height * 0.5f - 3.0f, plMath::Max(w, 2.0f), 6.0f), color, 3.0f);
-      ctx.GetUi().Label(plUiFontSlot::Body, plRectFloat(content.x + barMax + 6.0f, content.y, 40.0f, content.height), SV(FmtPct(fraction)), 12.0f, ctx.GetTheme().m_TextDim);
+        ctx.GetBuilder().AddRect(plUiRect(content.x, content.y + content.height * 0.5f - 3.0f, plUiMath::Max(w, 2.0f), 6.0f), color, 3.0f);
+      ctx.GetUi().Label(plUiFontSlot::Body, plUiRect(content.x + barMax + 6.0f, content.y, 40.0f, content.height), SV(FmtPct(fraction)), 12.0f, ctx.GetTheme().m_TextDim);
     }
 
     const char* KindName(pprf::LeakKind kind)
@@ -92,7 +92,7 @@ namespace ppv
 
   // ------------------------------------------------------------------------------------------------ Scopes
 
-  void ViewerApp::DrawScopesPage(const plRectFloat& rect)
+  void ViewerApp::DrawScopesPage(const plUiRect& rect)
   {
     const plUiTheme& T = m_Theme;
     Session& s = *m_Session;
@@ -101,21 +101,21 @@ namespace ppv
     static const char* const kRanges[] = {"Selected frames", "Whole capture"};
     float x = rect.x + kPad;
     const float y = rect.y + 10.0f;
-    m_Ui.Segmented(m_Ui.GetId("ScopesMode"), plRectFloat(x, y, 180.0f, 28.0f), plMakeArrayPtr(kModes), m_uiScopesMode);
+    m_Ui.Segmented(m_Ui.GetId("ScopesMode"), plUiRect(x, y, 180.0f, 28.0f), std::span(kModes), m_uiScopesMode);
     x += 188.0f;
-    m_Ui.Segmented(m_Ui.GetId("ScopesRange"), plRectFloat(x, y, 270.0f, 28.0f), plMakeArrayPtr(kRanges), m_uiScopesRange);
+    m_Ui.Segmented(m_Ui.GetId("ScopesRange"), plUiRect(x, y, 270.0f, 28.0f), std::span(kRanges), m_uiScopesRange);
 
     plUiTextEditOptions search;
     search.m_bSearch = true;
     search.m_sPlaceholder = "Filter scopes";
-    const float filterW = plMath::Min(240.0f, rect.width - 500.0f);
+    const float filterW = plUiMath::Min(240.0f, rect.width - 500.0f);
     if (m_uiScopesMode == 0 && filterW > 100.0f)
-      plUiTextEdit::Draw(m_Ui, m_Ui.GetId("ScopesFilter"), plRectFloat(rect.x + rect.width - kPad - filterW, y, filterW, 28.0f), m_ScopesFilter, search);
+      plUiTextEdit::Draw(m_Ui, m_Ui.GetId("ScopesFilter"), plUiRect(rect.x + rect.width - kPad - filterW, y, filterW, 28.0f), m_ScopesFilter, search);
 
     const RangeStats& stats = m_uiScopesRange == 0 ? s.Selection() : s.Whole();
     const double frameCount = static_cast<double>(std::max<std::size_t>(stats.frames, 1));
     const double frameMs = std::max(stats.cpuMs, 1e-6);
-    const plRectFloat body(rect.x + kPad, rect.y + kToolbar, rect.width - kPad * 2.0f, rect.height - kToolbar - kPad);
+    const plUiRect body(rect.x + kPad, rect.y + kToolbar, rect.width - kPad * 2.0f, rect.height - kToolbar - kPad);
     const plUiTableStyle style = PageTableStyle();
 
     if (m_uiScopesMode == 0)
@@ -129,14 +129,14 @@ namespace ppv
         {"OWN SHARE OF THE FRAME", 190.0f, 110.0f, plUiTextHAlign::Left, true, false},
       };
 
-      const std::string_view filter(m_ScopesFilter.m_sText.GetData(), m_ScopesFilter.m_sText.GetElementCount());
+      const std::string_view filter(m_ScopesFilter.m_sText.c_str(), m_ScopesFilter.m_sText.size());
       m_ScopesOrder.clear();
       for (std::uint32_t i = 0; i < stats.rows.size(); ++i)
       {
         if (ContainsNoCase(s.Name(stats.rows[i].nameId), filter))
           m_ScopesOrder.push_back(i);
       }
-      const plInt32 column = m_ScopesTable.m_Header.m_iSortColumn;
+      const std::int32_t column = m_ScopesTable.m_Header.m_iSortColumn;
       const bool ascending = m_ScopesTable.m_Header.m_bSortAscending;
       if (column >= 0)
       {
@@ -154,16 +154,16 @@ namespace ppv
             } });
       }
 
-      plUInt32 selectedRow = plInvalidIndex;
-      for (plUInt32 r = 0; r < m_ScopesOrder.size(); ++r)
+      std::uint32_t selectedRow = plUiInvalidIndex;
+      for (std::uint32_t r = 0; r < m_ScopesOrder.size(); ++r)
       {
         if (stats.rows[m_ScopesOrder[r]].nameId == s.selName)
           selectedRow = r;
       }
       SyncSelection(m_ScopesTable, selectedRow);
 
-      const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("ScopesTable"), body, plMakeArrayPtr(kColumns), static_cast<plUInt32>(m_ScopesOrder.size()), m_ScopesTable,
-        [&](plUInt32 r, plUInt32 col, const plRectFloat&, plUiTableCellContext& ctx)
+      const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("ScopesTable"), body, std::span(kColumns), static_cast<std::uint32_t>(m_ScopesOrder.size()), m_ScopesTable,
+        [&](std::uint32_t r, std::uint32_t col, const plUiRect&, plUiTableCellContext& ctx)
         {
           const ScopeRow& row = stats.rows[m_ScopesOrder[r]];
           switch (col)
@@ -180,7 +180,7 @@ namespace ppv
 
       if (result.m_bSelectionChanged)
       {
-        const plUInt32 picked = FirstSelected(m_ScopesTable);
+        const std::uint32_t picked = FirstSelected(m_ScopesTable);
         SelectScope(picked < m_ScopesOrder.size() ? stats.rows[m_ScopesOrder[picked]].nameId : 0);
       }
       if (result.m_uiActivatedRow < m_ScopesOrder.size())
@@ -189,7 +189,7 @@ namespace ppv
         m_Page = Page::Timeline;
       }
       if (m_ScopesOrder.empty())
-        Text(plRectFloat(body.x, body.y + 48.0f, body.width, 20.0f), stats.rows.empty() ? "These frames carry no scopes." : "No scope matches the filter.", 12.5f, T.m_TextDim, plUiTextHAlign::Center);
+        Text(plUiRect(body.x, body.y + 48.0f, body.width, 20.0f), stats.rows.empty() ? "These frames carry no scopes." : "No scope matches the filter.", 12.5f, T.m_TextDim, plUiTextHAlign::Center);
       return;
     }
 
@@ -212,13 +212,13 @@ namespace ppv
       ids[i] = HashId(ids[static_cast<std::size_t>(node.parent)], node.isThread ? node.threadId + 0x100000000ull : node.nameId);
       indexOf.emplace(ids[i], i);
     }
-    const auto nodeOf = [&](plUInt64 id) -> const TreeNode*
+    const auto nodeOf = [&](std::uint64_t id) -> const TreeNode*
     {
       const auto it = indexOf.find(id);
       return it == indexOf.end() ? nullptr : &stats.tree[it->second];
     };
 
-    if (m_ScopesTree.m_Expanded.IsEmpty())
+    if (m_ScopesTree.m_Expanded.empty())
     {
       for (const std::uint32_t thread : stats.tree[0].children)
       {
@@ -232,24 +232,24 @@ namespace ppv
     }
 
     plUiTreeModel model;
-    model.m_GetChildCount = [&](plUInt64 parent) -> plUInt32
+    model.m_GetChildCount = [&](std::uint64_t parent) -> std::uint32_t
     {
       const TreeNode* node = nodeOf(parent);
-      return node != nullptr ? static_cast<plUInt32>(node->children.size()) : 0;
+      return node != nullptr ? static_cast<std::uint32_t>(node->children.size()) : 0;
     };
-    model.m_GetChild = [&](plUInt64 parent, plUInt32 index) -> plUInt64
+    model.m_GetChild = [&](std::uint64_t parent, std::uint32_t index) -> std::uint64_t
     {
       const TreeNode* node = nodeOf(parent);
       return node != nullptr && index < node->children.size() ? ids[node->children[index]] : 0;
     };
-    model.m_GetLabel = [&](plUInt64 item, plStringBuilder& out_label)
+    model.m_GetLabel = [&](std::uint64_t item, plUiString& out_label)
     {
       const TreeNode* node = nodeOf(item);
       if (node == nullptr)
         return;
       out_label = node->isThread ? SV(ThreadLabel(node->threadId)) : SV(s.Name(node->nameId));
     };
-    model.m_DrawCell = [&](plUInt64 item, plUInt32 col, const plRectFloat&, plUiTableCellContext& ctx)
+    model.m_DrawCell = [&](std::uint64_t item, std::uint32_t col, const plUiRect&, plUiTableCellContext& ctx)
     {
       const TreeNode* node = nodeOf(item);
       if (node == nullptr)
@@ -267,12 +267,12 @@ namespace ppv
       }
     };
 
-    const plUiTreeResult result = plUiTree::Draw(m_Ui, m_Ui.GetId("ScopesTree"), body, plMakeArrayPtr(kTreeColumns), model, m_ScopesTree, style);
+    const plUiTreeResult result = plUiTree::Draw(m_Ui, m_Ui.GetId("ScopesTree"), body, std::span(kTreeColumns), model, m_ScopesTree, style);
     if (result.m_bSelectionChanged)
     {
-      for (auto it = m_ScopesTree.m_Selected.GetIterator(); it.IsValid(); ++it)
+      for (const std::uint64_t selected : m_ScopesTree.m_Selected)
       {
-        const TreeNode* node = nodeOf(it.Key());
+        const TreeNode* node = nodeOf(selected);
         if (node != nullptr && !node->isThread)
           SelectScope(node->nameId);
         break;
@@ -288,7 +288,7 @@ namespace ppv
 
   // ------------------------------------------------------------------------------------------------ GPU passes
 
-  void ViewerApp::DrawGpuPage(const plRectFloat& rect)
+  void ViewerApp::DrawGpuPage(const plUiRect& rect)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
@@ -311,10 +311,10 @@ namespace ppv
     const float x = rect.x + kPad;
     const float w = rect.width - kPad * 2.0f;
     float y = rect.y + 12.0f;
-    Text(plRectFloat(x, y, w, 18.0f), "GPU frame: " + FmtMs(total) + (s.selFirst == s.selLast ? "" : " on average") + " in " + FmtCount(stats.gpu.size()) + " passes", 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
-    Text(plRectFloat(x, y, w, 18.0f), "Budget " + FmtMs(s.BudgetMs()), 12.0f, T.m_TextFaint, plUiTextHAlign::Right);
+    Text(plUiRect(x, y, w, 18.0f), "GPU frame: " + FmtMs(total) + (s.selFirst == s.selLast ? "" : " on average") + " in " + FmtCount(stats.gpu.size()) + " passes", 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    Text(plUiRect(x, y, w, 18.0f), "Budget " + FmtMs(s.BudgetMs()), 12.0f, T.m_TextFaint, plUiTextHAlign::Right);
     y += 26.0f;
-    const plRectFloat bar(x, y, w, 26.0f);
+    const plUiRect bar(x, y, w, 26.0f);
     b.AddRect(bar, T.m_Surface, 3.0f);
     b.PushClip(bar);
     {
@@ -323,7 +323,7 @@ namespace ppv
       for (const GpuRow& row : stats.gpu)
       {
         const float bw = static_cast<float>(row.totalMs / frameCount / full) * bar.width;
-        const plRectFloat r(bx, bar.y, std::max(bw - 1.0f, 1.0f), bar.height);
+        const plUiRect r(bx, bar.y, std::max(bw - 1.0f, 1.0f), bar.height);
         bx += bw;
         bool hovered = false;
         if (m_Ui.ButtonBehavior(m_Ui.GetId(0x6B000000ull + row.nameId), r, &hovered))
@@ -334,15 +334,15 @@ namespace ppv
         {
           const plUiFontSlot font = selected ? plUiFontSlot::SemiBold : plUiFontSlot::Body;
           const std::string_view name = s.Name(row.nameId);
-          plStringBuilder label;
-          m_Ui.ElideText(font, plStringView(name.data(), static_cast<plUInt32>(name.size())), 12.0f, r.width - 12.0f, label);
-          m_Ui.Label(font, plRectFloat(r.x + 6.0f, r.y, r.width - 8.0f, r.height), label, 12.0f, selected ? T.m_OnAccent : T.m_Text);
+          plUiString label;
+          m_Ui.ElideText(font, plUiStringView(name.data(), static_cast<std::uint32_t>(name.size())), 12.0f, r.width - 12.0f, label);
+          m_Ui.Label(font, plUiRect(r.x + 6.0f, r.y, r.width - 8.0f, r.height), label, 12.0f, selected ? T.m_OnAccent : T.m_Text);
         }
         if (hovered)
           HoverCard(s.Name(row.nameId), FmtMs(row.totalMs / frameCount) + " per frame \xC2\xB7 " + FmtPct(row.totalMs / frameCount / std::max(total, 1e-9)) + " of the GPU frame");
       }
       const float budgetX = bar.x + static_cast<float>(s.BudgetMs() / full) * bar.width;
-      b.AddRect(plRectFloat(budgetX - 1.0f, bar.y, 1.0f, bar.height), T.m_Text);
+      b.AddRect(plUiRect(budgetX - 1.0f, bar.y, 1.0f, bar.height), T.m_Text);
     }
     b.PopClip();
     y += 40.0f;
@@ -362,7 +362,7 @@ namespace ppv
     m_GpuOrder.resize(stats.gpu.size());
     for (std::uint32_t i = 0; i < m_GpuOrder.size(); ++i)
       m_GpuOrder[i] = i;
-    const plInt32 column = m_GpuTable.m_Header.m_iSortColumn;
+    const std::int32_t column = m_GpuTable.m_Header.m_iSortColumn;
     const bool ascending = m_GpuTable.m_Header.m_bSortAscending;
     if (column >= 0)
     {
@@ -384,8 +384,8 @@ namespace ppv
           } });
     }
 
-    plUInt32 selectedRow = plInvalidIndex;
-    for (plUInt32 r = 0; r < m_GpuOrder.size(); ++r)
+    std::uint32_t selectedRow = plUiInvalidIndex;
+    for (std::uint32_t r = 0; r < m_GpuOrder.size(); ++r)
     {
       if (stats.gpu[m_GpuOrder[r]].nameId == s.selName)
         selectedRow = r;
@@ -393,8 +393,8 @@ namespace ppv
     SyncSelection(m_GpuTable, selectedRow);
 
     const auto perFrame = [&](std::uint64_t n) { return FmtCount(static_cast<std::uint64_t>(static_cast<double>(n) / frameCount + 0.5)); };
-    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("GpuTable"), plRectFloat(x, y, w, rect.y + rect.height - y - kPad), plMakeArrayPtr(kColumns), static_cast<plUInt32>(m_GpuOrder.size()), m_GpuTable,
-      [&](plUInt32 r, plUInt32 col, const plRectFloat&, plUiTableCellContext& ctx)
+    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("GpuTable"), plUiRect(x, y, w, rect.y + rect.height - y - kPad), std::span(kColumns), static_cast<std::uint32_t>(m_GpuOrder.size()), m_GpuTable,
+      [&](std::uint32_t r, std::uint32_t col, const plUiRect&, plUiTableCellContext& ctx)
       {
         const GpuRow& row = stats.gpu[m_GpuOrder[r]];
         switch (col)
@@ -413,14 +413,14 @@ namespace ppv
       PageTableStyle());
     if (result.m_bSelectionChanged)
     {
-      const plUInt32 picked = FirstSelected(m_GpuTable);
+      const std::uint32_t picked = FirstSelected(m_GpuTable);
       SelectScope(picked < m_GpuOrder.size() ? stats.gpu[m_GpuOrder[picked]].nameId : 0);
     }
   }
 
   // ------------------------------------------------------------------------------------------------ Samples
 
-  void ViewerApp::DrawSamplesPage(const plRectFloat& rect)
+  void ViewerApp::DrawSamplesPage(const plUiRect& rect)
   {
     const plUiTheme& T = m_Theme;
     Session& s = *m_Session;
@@ -428,13 +428,13 @@ namespace ppv
 
     static const char* const kModes[] = {"Hot functions", "Hot objects"};
     const float x = rect.x + kPad;
-    m_Ui.Segmented(m_Ui.GetId("SamplesMode"), plRectFloat(x, rect.y + 10.0f, 250.0f, 28.0f), plMakeArrayPtr(kModes), m_uiSamplesMode);
+    m_Ui.Segmented(m_Ui.GetId("SamplesMode"), plUiRect(x, rect.y + 10.0f, 250.0f, 28.0f), std::span(kModes), m_uiSamplesMode);
 
     // One frame holds too few samples to mean anything, so a single selected frame shows the whole capture.
     const bool whole = s.SelectedFrames() < 2;
     const std::size_t first = whole ? 0 : s.selFirst;
     const std::size_t last = whole ? s.FrameCount() - 1 : s.selLast;
-    Text(plRectFloat(x + 262.0f, rect.y + 10.0f, rect.width - 280.0f, 28.0f), whole ? "Showing the whole capture. Select a range of frames in the ribbon to narrow it." : "Showing the " + FmtCount(last - first + 1) + " selected frames.", 12.0f, T.m_TextFaint);
+    Text(plUiRect(x + 262.0f, rect.y + 10.0f, rect.width - 280.0f, 28.0f), whole ? "Showing the whole capture. Select a range of frames in the ribbon to narrow it." : "Showing the " + FmtCount(last - first + 1) + " selected frames.", 12.0f, T.m_TextFaint);
 
     struct Row
     {
@@ -451,7 +451,7 @@ namespace ppv
       const Session* session = nullptr;
       std::uint64_t version = 0;
       std::size_t first = 0, last = 0;
-      plUInt32 mode = 99;
+      std::uint32_t mode = 99;
       std::vector<Row> rows;
       std::uint64_t total = 0;
     } cache;
@@ -562,7 +562,7 @@ namespace ppv
       }
     }
 
-    const plRectFloat body(x, rect.y + kToolbar, rect.width - kPad * 2.0f, rect.height - kToolbar - kPad);
+    const plUiRect body(x, rect.y + kToolbar, rect.width - kPad * 2.0f, rect.height - kToolbar - kPad);
     if (cache.rows.empty())
     {
       if (m_uiSamplesMode == 0)
@@ -582,8 +582,8 @@ namespace ppv
         {"SAMPLES", 80.0f, 56.0f, plUiTextHAlign::Right, false, false},
       };
       const double total = static_cast<double>(std::max<std::uint64_t>(cache.total, 1));
-      plUiTable::Draw(m_Ui, m_Ui.GetId("SamplesTable"), body, plMakeArrayPtr(kColumns), static_cast<plUInt32>(cache.rows.size()), m_SamplesTable,
-        [&](plUInt32 r, plUInt32 col, const plRectFloat&, plUiTableCellContext& ctx)
+      plUiTable::Draw(m_Ui, m_Ui.GetId("SamplesTable"), body, std::span(kColumns), static_cast<std::uint32_t>(cache.rows.size()), m_SamplesTable,
+        [&](std::uint32_t r, std::uint32_t col, const plUiRect&, plUiTableCellContext& ctx)
         {
           const Row& row = cache.rows[r];
           switch (col)
@@ -610,8 +610,8 @@ namespace ppv
       double sum = 0;
       for (const Row& row : cache.rows)
         sum += row.ms;
-      plUiTable::Draw(m_Ui, m_Ui.GetId("ObjectsTable"), body, plMakeArrayPtr(kColumns), static_cast<plUInt32>(cache.rows.size()), m_SamplesTable,
-        [&](plUInt32 r, plUInt32 col, const plRectFloat&, plUiTableCellContext& ctx)
+      plUiTable::Draw(m_Ui, m_Ui.GetId("ObjectsTable"), body, std::span(kColumns), static_cast<std::uint32_t>(cache.rows.size()), m_SamplesTable,
+        [&](std::uint32_t r, std::uint32_t col, const plUiRect&, plUiTableCellContext& ctx)
         {
           const Row& row = cache.rows[r];
           switch (col)
@@ -630,7 +630,7 @@ namespace ppv
 
   // ------------------------------------------------------------------------------------------------ Markers
 
-  void ViewerApp::DrawMarkersPage(const plRectFloat& rect)
+  void ViewerApp::DrawMarkersPage(const plUiRect& rect)
   {
     const plUiTheme& T = m_Theme;
     Session& s = *m_Session;
@@ -649,15 +649,15 @@ namespace ppv
       ++counts[static_cast<int>(m.category) % kCategories];
 
     std::string countText[kCategories + 1];
-    plHybridArray<plUiChip, 10> chips;
-    plHybridArray<plUInt32, 10> chipFilter;
+    plUiSmallArray<plUiChip, 10> chips;
+    plUiSmallArray<std::uint32_t, 10> chipFilter;
     countText[0] = FmtCount(markers.size());
     plUiChip all;
     all.m_sLabel = "All";
     all.m_sCount = SV(countText[0]);
     all.m_bSelected = m_uiMarkerFilter == 0;
-    chips.PushBack(all);
-    chipFilter.PushBack(0);
+    chips.push_back(all);
+    chipFilter.push_back(0);
     for (int c = 0; c < kCategories; ++c)
     {
       if (counts[c] == 0)
@@ -666,19 +666,19 @@ namespace ppv
       plUiChip chip;
       chip.m_sLabel = pprf::ToString(static_cast<pprf::MarkerCategory>(c));
       chip.m_sCount = SV(countText[c + 1]);
-      chip.m_bSelected = m_uiMarkerFilter == static_cast<plUInt32>(c) + 1;
-      chips.PushBack(chip);
-      chipFilter.PushBack(static_cast<plUInt32>(c) + 1);
+      chip.m_bSelected = m_uiMarkerFilter == static_cast<std::uint32_t>(c) + 1;
+      chips.push_back(chip);
+      chipFilter.push_back(static_cast<std::uint32_t>(c) + 1);
     }
-    plUInt32 clicked = plInvalidIndex;
-    const float chipsH = m_Ui.ChipList(m_Ui.GetId("MarkerChips"), plRectFloat(rect.x + kPad, rect.y + 12.0f, rect.width - kPad * 2.0f, 28.0f), chips.GetArrayPtr(), &clicked);
-    if (clicked != plInvalidIndex)
+    std::uint32_t clicked = plUiInvalidIndex;
+    const float chipsH = m_Ui.ChipList(m_Ui.GetId("MarkerChips"), plUiRect(rect.x + kPad, rect.y + 12.0f, rect.width - kPad * 2.0f, 28.0f), plUiSpan<const plUiChip>(chips.data(), chips.size()), &clicked);
+    if (clicked != plUiInvalidIndex)
       m_uiMarkerFilter = chipFilter[clicked];
 
     std::vector<std::uint32_t> order;
     for (std::uint32_t i = 0; i < markers.size(); ++i)
     {
-      if (m_uiMarkerFilter == 0 || static_cast<plUInt32>(markers[i].category) + 1 == m_uiMarkerFilter)
+      if (m_uiMarkerFilter == 0 || static_cast<std::uint32_t>(markers[i].category) + 1 == m_uiMarkerFilter)
         order.push_back(i);
     }
 
@@ -692,8 +692,8 @@ namespace ppv
     const double startUs = static_cast<double>(s.FrameBeginUs(0));
     const double budget = s.BudgetMs();
     const float top = rect.y + 12.0f + chipsH + 10.0f;
-    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("MarkersTable"), plRectFloat(rect.x + kPad, top, rect.width - kPad * 2.0f, rect.y + rect.height - top - kPad), plMakeArrayPtr(kColumns), static_cast<plUInt32>(order.size()), m_MarkersTable,
-      [&](plUInt32 r, plUInt32 col, const plRectFloat&, plUiTableCellContext& ctx)
+    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("MarkersTable"), plUiRect(rect.x + kPad, top, rect.width - kPad * 2.0f, rect.y + rect.height - top - kPad), std::span(kColumns), static_cast<std::uint32_t>(order.size()), m_MarkersTable,
+      [&](std::uint32_t r, std::uint32_t col, const plUiRect&, plUiTableCellContext& ctx)
       {
         const pprf::Marker& m = markers[order[r]];
         const std::size_t slot = s.SlotOfFrame(m.frameIndex);
@@ -710,15 +710,15 @@ namespace ppv
         }
       },
       PageTableStyle());
-    if (result.m_bSelectionChanged || result.m_uiActivatedRow != plInvalidIndex)
+    if (result.m_bSelectionChanged || result.m_uiActivatedRow != plUiInvalidIndex)
     {
-      const plUInt32 picked = result.m_uiActivatedRow != plInvalidIndex ? result.m_uiActivatedRow : FirstSelected(m_MarkersTable);
+      const std::uint32_t picked = result.m_uiActivatedRow != plUiInvalidIndex ? result.m_uiActivatedRow : FirstSelected(m_MarkersTable);
       if (picked < order.size())
       {
         const std::size_t slot = s.SlotOfFrame(markers[order[picked]].frameIndex);
         if (slot != static_cast<std::size_t>(-1))
           SelectFrames(slot, slot);
-        if (result.m_uiActivatedRow != plInvalidIndex)
+        if (result.m_uiActivatedRow != plUiInvalidIndex)
           m_Page = Page::Timeline;
       }
     }
@@ -726,7 +726,7 @@ namespace ppv
 
   // ------------------------------------------------------------------------------------------------ Hitches
 
-  void ViewerApp::DrawHitchesPage(const plRectFloat& rect)
+  void ViewerApp::DrawHitchesPage(const plUiRect& rect)
   {
     const plUiTheme& T = m_Theme;
     Session& s = *m_Session;
@@ -741,13 +741,13 @@ namespace ppv
 
     const float x = rect.x + kPad;
     const float w = rect.width - kPad * 2.0f;
-    Text(plRectFloat(x, rect.y + 12.0f, w, 18.0f), FmtCount(hitches.size()) + (hitches.size() == 1 ? " frame" : " frames") + " stalled", 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
-    Text(plRectFloat(x, rect.y + 12.0f, w, 18.0f), "The culprits are the main thread's scopes that ran longest beyond their usual time. Double-click a row to open its frame.", 12.0f, T.m_TextFaint, plUiTextHAlign::Right);
+    Text(plUiRect(x, rect.y + 12.0f, w, 18.0f), FmtCount(hitches.size()) + (hitches.size() == 1 ? " frame" : " frames") + " stalled", 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    Text(plUiRect(x, rect.y + 12.0f, w, 18.0f), "The culprits are the main thread's scopes that ran longest beyond their usual time. Double-click a row to open its frame.", 12.0f, T.m_TextFaint, plUiTextHAlign::Right);
 
     // the stall stack of the selected hitch sits under the table
     const HitchRow* selected = nullptr;
-    plUInt32 selectedRow = plInvalidIndex;
-    for (plUInt32 r = 0; r < hitches.size(); ++r)
+    std::uint32_t selectedRow = plUiInvalidIndex;
+    for (std::uint32_t r = 0; r < hitches.size(); ++r)
     {
       if (hitches[r].slot == s.selFirst && s.selFirst == s.selLast)
       {
@@ -757,7 +757,7 @@ namespace ppv
     }
     SyncSelection(m_HitchesTable, selectedRow);
     const pprf::StackEntry* stack = selected != nullptr && selected->stallStackId != 0 ? s.cap.FindStack(selected->stallStackId) : nullptr;
-    const float stackH = stack != nullptr ? plMath::Min(34.0f + 20.0f * static_cast<float>(stack->addresses.size()), rect.height * 0.4f) : 0.0f;
+    const float stackH = stack != nullptr ? plUiMath::Min(34.0f + 20.0f * static_cast<float>(stack->addresses.size()), rect.height * 0.4f) : 0.0f;
 
     static const plUiTableColumn kColumns[] = {
       {"FRAME", 70.0f, 56.0f, plUiTextHAlign::Left, false, false},
@@ -773,8 +773,8 @@ namespace ppv
     const float top = rect.y + 42.0f;
     plUiTableStyle style = PageTableStyle();
     style.m_fRowHeight = 30.0f;
-    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("HitchesTable"), plRectFloat(x, top, w, rect.y + rect.height - top - kPad - stackH), plMakeArrayPtr(kColumns), static_cast<plUInt32>(hitches.size()), m_HitchesTable,
-      [&](plUInt32 r, plUInt32 col, const plRectFloat& cell, plUiTableCellContext& ctx)
+    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("HitchesTable"), plUiRect(x, top, w, rect.y + rect.height - top - kPad - stackH), std::span(kColumns), static_cast<std::uint32_t>(hitches.size()), m_HitchesTable,
+      [&](std::uint32_t r, std::uint32_t col, const plUiRect& cell, plUiTableCellContext& ctx)
       {
         const HitchRow& h = hitches[r];
         if (col == 0)
@@ -782,13 +782,13 @@ namespace ppv
         else if (col == 1)
         {
           // the bar shows the frame against the longest hitch; the tick is the budget
-          const plRectFloat content = ctx.GetContentRect();
+          const plUiRect content = ctx.GetContentRect();
           const float barW = content.width - 64.0f;
           const float cy = content.y + content.height * 0.5f;
-          ctx.GetBuilder().AddRect(plRectFloat(content.x, cy - 3.0f, barW * h.frameMs / longest, 6.0f), T.m_Error, 3.0f);
-          ctx.GetBuilder().AddRect(plRectFloat(content.x + barW * static_cast<float>(budget) / longest, cy - 6.0f, 1.0f, 12.0f), T.m_Text);
-          m_Ui.Label(plUiFontSlot::Body, plRectFloat(content.x + barW + 6.0f, content.y, 58.0f, content.height), SV(FmtMs(h.frameMs)), 12.5f, T.m_Text);
-          PL_IGNORE_UNUSED(cell);
+          ctx.GetBuilder().AddRect(plUiRect(content.x, cy - 3.0f, barW * h.frameMs / longest, 6.0f), T.m_Error, 3.0f);
+          ctx.GetBuilder().AddRect(plUiRect(content.x + barW * static_cast<float>(budget) / longest, cy - 6.0f, 1.0f, 12.0f), T.m_Text);
+          m_Ui.Label(plUiFontSlot::Body, plUiRect(content.x + barW + 6.0f, content.y, 58.0f, content.height), SV(FmtMs(h.frameMs)), 12.5f, T.m_Text);
+          PLUI_IGNORE_UNUSED(cell);
         }
         else
         {
@@ -800,29 +800,29 @@ namespace ppv
         }
       },
       style);
-    if (result.m_bSelectionChanged || result.m_uiActivatedRow != plInvalidIndex)
+    if (result.m_bSelectionChanged || result.m_uiActivatedRow != plUiInvalidIndex)
     {
-      const plUInt32 picked = result.m_uiActivatedRow != plInvalidIndex ? result.m_uiActivatedRow : FirstSelected(m_HitchesTable);
+      const std::uint32_t picked = result.m_uiActivatedRow != plUiInvalidIndex ? result.m_uiActivatedRow : FirstSelected(m_HitchesTable);
       if (picked < hitches.size())
       {
         SelectFrames(hitches[picked].slot, hitches[picked].slot);
         if (hitches[picked].culprits[0].nameId != 0)
           s.selName = hitches[picked].culprits[0].nameId;
-        if (result.m_uiActivatedRow != plInvalidIndex)
+        if (result.m_uiActivatedRow != plUiInvalidIndex)
           m_Page = Page::Timeline;
       }
     }
 
     if (stack != nullptr)
     {
-      const plRectFloat panel(x, rect.y + rect.height - kPad - stackH + 8.0f, w, stackH - 8.0f);
+      const plUiRect panel(x, rect.y + rect.height - kPad - stackH + 8.0f, w, stackH - 8.0f);
       Panel(panel);
-      Text(plRectFloat(panel.x + 12.0f, panel.y + 6.0f, panel.width, 18.0f), "WHERE THE MAIN THREAD WAS STUCK IN FRAME " + FmtCount(selected->frameIndex), 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+      Text(plUiRect(panel.x + 12.0f, panel.y + 6.0f, panel.width, 18.0f), "WHERE THE MAIN THREAD WAS STUCK IN FRAME " + FmtCount(selected->frameIndex), 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
       m_Ui.GetBuilder().PushClip(panel);
       float ly = panel.y + 28.0f;
       for (std::size_t i = 0; i < stack->addresses.size(); ++i)
       {
-        Mono(plRectFloat(panel.x + 12.0f, ly, panel.width - 24.0f, 20.0f), SymbolLabel(stack->addresses[i], true), 12.0f, i == 0 ? T.m_Text : T.m_TextDim);
+        Mono(plUiRect(panel.x + 12.0f, ly, panel.width - 24.0f, 20.0f), SymbolLabel(stack->addresses[i], true), 12.0f, i == 0 ? T.m_Text : T.m_TextDim);
         ly += 20.0f;
       }
       m_Ui.GetBuilder().PopClip();
@@ -831,7 +831,7 @@ namespace ppv
 
   // ------------------------------------------------------------------------------------------------ Leaks
 
-  void ViewerApp::DrawLeaksPage(const plRectFloat& rect)
+  void ViewerApp::DrawLeaksPage(const plUiRect& rect)
   {
     plUiDrawBuilder& b = m_Ui.GetBuilder();
     const plUiTheme& T = m_Theme;
@@ -859,7 +859,7 @@ namespace ppv
 
     if (s.cap.GetLeakReports().empty())
     {
-      EmptyState(plRectFloat(rect.x, rect.y + 40.0f, rect.width, rect.height - 40.0f), "No leak report", connected ? "Press Run 4 cycles: the application repeats play and stop and reports what kept growing." : "A leak report lists what kept growing while the application repeated the same thing, such as play and stop. Connect to a running application to make one.");
+      EmptyState(plUiRect(rect.x, rect.y + 40.0f, rect.width, rect.height - 40.0f), "No leak report", connected ? "Press Run 4 cycles: the application repeats play and stop and reports what kept growing." : "A leak report lists what kept growing while the application repeated the same thing, such as play and stop. Connect to a running application to make one.");
       return;
     }
 
@@ -880,29 +880,29 @@ namespace ppv
       countText[v + 1] = FmtCount(counts[v]);
       chips[v + 1].m_sLabel = VerdictName(static_cast<pprf::LeakVerdict>(v));
       chips[v + 1].m_sCount = SV(countText[v + 1]);
-      chips[v + 1].m_bSelected = m_uiLeakFilter == static_cast<plUInt32>(v) + 1;
+      chips[v + 1].m_bSelected = m_uiLeakFilter == static_cast<std::uint32_t>(v) + 1;
     }
-    plUInt32 clicked = plInvalidIndex;
-    const float chipsH = m_Ui.ChipList(m_Ui.GetId("LeakChips"), plRectFloat(x, rect.y + 12.0f, right - x, 28.0f), plMakeArrayPtr(chips), &clicked);
-    if (clicked != plInvalidIndex)
+    std::uint32_t clicked = plUiInvalidIndex;
+    const float chipsH = m_Ui.ChipList(m_Ui.GetId("LeakChips"), plUiRect(x, rect.y + 12.0f, right - x, 28.0f), std::span(chips), &clicked);
+    if (clicked != plUiInvalidIndex)
     {
       m_uiLeakFilter = clicked;
-      m_uiLeakSelected = plInvalidIndex;
+      m_uiLeakSelected = plUiInvalidIndex;
     }
 
     std::vector<std::uint32_t> order;
     for (std::uint32_t i = 0; i < report.rows.size(); ++i)
     {
-      if (m_uiLeakFilter == 0 || static_cast<plUInt32>(report.rows[i].verdict) + 1 == m_uiLeakFilter)
+      if (m_uiLeakFilter == 0 || static_cast<std::uint32_t>(report.rows[i].verdict) + 1 == m_uiLeakFilter)
         order.push_back(i);
     }
     std::stable_sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t c) { return static_cast<int>(report.rows[a].verdict) < static_cast<int>(report.rows[c].verdict); });
 
     const pprf::LeakRow* selected = m_uiLeakSelected < report.rows.size() ? &report.rows[m_uiLeakSelected] : nullptr;
     const pprf::StackEntry* stack = selected != nullptr && selected->stackId != 0 ? s.cap.FindStack(selected->stackId) : nullptr;
-    const float stackH = selected != nullptr ? plMath::Min(58.0f + 20.0f * static_cast<float>(stack != nullptr ? stack->addresses.size() : 1), rect.height * 0.42f) : 0.0f;
-    plUInt32 selectedRow = plInvalidIndex;
-    for (plUInt32 r = 0; r < order.size(); ++r)
+    const float stackH = selected != nullptr ? plUiMath::Min(58.0f + 20.0f * static_cast<float>(stack != nullptr ? stack->addresses.size() : 1), rect.height * 0.42f) : 0.0f;
+    std::uint32_t selectedRow = plUiInvalidIndex;
+    for (std::uint32_t r = 0; r < order.size(); ++r)
     {
       if (order[r] == m_uiLeakSelected)
         selectedRow = r;
@@ -919,9 +919,9 @@ namespace ppv
       {"MEMORY", 100.0f, 70.0f, plUiTextHAlign::Right, false, false},
     };
     const float top = rect.y + 12.0f + chipsH + 8.0f;
-    Text(plRectFloat(x, top, w, 16.0f), "After " + FmtCount(report.cycles) + " cycles: a leak grows every cycle, a cache grows and then levels off.", 12.0f, T.m_TextFaint);
-    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("LeaksTable"), plRectFloat(x, top + 24.0f, w, rect.y + rect.height - top - 24.0f - kPad - stackH), plMakeArrayPtr(kColumns), static_cast<plUInt32>(order.size()), m_LeaksTable,
-      [&](plUInt32 r, plUInt32 col, const plRectFloat&, plUiTableCellContext& ctx)
+    Text(plUiRect(x, top, w, 16.0f), "After " + FmtCount(report.cycles) + " cycles: a leak grows every cycle, a cache grows and then levels off.", 12.0f, T.m_TextFaint);
+    const plUiTableResult result = plUiTable::Draw(m_Ui, m_Ui.GetId("LeaksTable"), plUiRect(x, top + 24.0f, w, rect.y + rect.height - top - 24.0f - kPad - stackH), std::span(kColumns), static_cast<std::uint32_t>(order.size()), m_LeaksTable,
+      [&](std::uint32_t r, std::uint32_t col, const plUiRect&, plUiTableCellContext& ctx)
       {
         const pprf::LeakRow& row = report.rows[order[r]];
         const bool leak = row.verdict == pprf::LeakVerdict::Leak;
@@ -934,21 +934,21 @@ namespace ppv
           case 4:
           {
             // one bar per cycle, so growth reads as a staircase
-            const plRectFloat content = ctx.GetContentRect();
+            const plUiRect content = ctx.GetContentRect();
             std::uint32_t most = 1;
             for (const std::uint32_t c : row.counts)
               most = std::max(most, c);
             float bx = content.x;
             for (const std::uint32_t c : row.counts)
             {
-              const float h = plMath::Max(2.0f, (content.height - 8.0f) * static_cast<float>(c) / static_cast<float>(most));
-              ctx.GetBuilder().AddRect(plRectFloat(bx, content.y + content.height - 4.0f - h, 12.0f, h), leak ? T.m_Error : Color(120, 120, 128, 255), 1.0f);
+              const float h = plUiMath::Max(2.0f, (content.height - 8.0f) * static_cast<float>(c) / static_cast<float>(most));
+              ctx.GetBuilder().AddRect(plUiRect(bx, content.y + content.height - 4.0f - h, 12.0f, h), leak ? T.m_Error : Color(120, 120, 128, 255), 1.0f);
               bx += 15.0f;
             }
             std::string text;
             for (std::size_t i = 0; i < row.counts.size(); ++i)
               text += (i == 0 ? "" : ", ") + FmtCount(row.counts[i]);
-            m_Ui.Label(plUiFontSlot::Mono, plRectFloat(bx + 6.0f, content.y, content.x + content.width - bx - 6.0f, content.height), SV(text), 11.0f, T.m_TextDim);
+            m_Ui.Label(plUiFontSlot::Mono, plUiRect(bx + 6.0f, content.y, content.x + content.width - bx - 6.0f, content.height), SV(text), 11.0f, T.m_TextDim);
             break;
           }
           case 5:
@@ -963,25 +963,25 @@ namespace ppv
       PageTableStyle());
     if (result.m_bSelectionChanged)
     {
-      const plUInt32 picked = FirstSelected(m_LeaksTable);
-      m_uiLeakSelected = picked < order.size() ? order[picked] : plInvalidIndex;
+      const std::uint32_t picked = FirstSelected(m_LeaksTable);
+      m_uiLeakSelected = picked < order.size() ? order[picked] : plUiInvalidIndex;
     }
 
     if (selected != nullptr)
     {
-      const plRectFloat panel(x, rect.y + rect.height - kPad - stackH + 8.0f, w, stackH - 8.0f);
+      const plUiRect panel(x, rect.y + rect.height - kPad - stackH + 8.0f, w, stackH - 8.0f);
       Panel(panel);
-      Text(plRectFloat(panel.x + 12.0f, panel.y + 6.0f, panel.width - 24.0f, 18.0f), "WHERE IT IS ALLOCATED", 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
-      Text(plRectFloat(panel.x + 12.0f, panel.y + 6.0f, panel.width - 24.0f, 18.0f), std::string(s.Name(selected->nameId)) + " \xC2\xB7 " + VerdictName(selected->verdict), 12.0f, T.m_TextDim, plUiTextHAlign::Right);
+      Text(plUiRect(panel.x + 12.0f, panel.y + 6.0f, panel.width - 24.0f, 18.0f), "WHERE IT IS ALLOCATED", 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+      Text(plUiRect(panel.x + 12.0f, panel.y + 6.0f, panel.width - 24.0f, 18.0f), std::string(s.Name(selected->nameId)) + " \xC2\xB7 " + VerdictName(selected->verdict), 12.0f, T.m_TextDim, plUiTextHAlign::Right);
       b.PushClip(panel);
       float ly = panel.y + 30.0f;
       if (stack == nullptr)
-        Text(plRectFloat(panel.x + 12.0f, ly, panel.width - 24.0f, 20.0f), "The report has no call stack for this row.", 12.5f, T.m_TextDim);
+        Text(plUiRect(panel.x + 12.0f, ly, panel.width - 24.0f, 20.0f), "The report has no call stack for this row.", 12.5f, T.m_TextDim);
       else
       {
         for (std::size_t i = 0; i < stack->addresses.size(); ++i)
         {
-          Mono(plRectFloat(panel.x + 12.0f, ly, panel.width - 24.0f, 20.0f), SymbolLabel(stack->addresses[i], true), 12.0f, i == 0 ? T.m_Text : T.m_TextDim);
+          Mono(plUiRect(panel.x + 12.0f, ly, panel.width - 24.0f, 20.0f), SymbolLabel(stack->addresses[i], true), 12.0f, i == 0 ? T.m_Text : T.m_TextDim);
           ly += 20.0f;
         }
       }
