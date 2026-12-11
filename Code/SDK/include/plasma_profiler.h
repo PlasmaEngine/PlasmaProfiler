@@ -35,6 +35,9 @@
 
 #define PLP_DEFAULT_PORT 8086
 
+/* The SDK names itself and its version in Hello, so a viewer knows which live controls it honours. */
+#define PLP_SDK_VERSION_STRING "0.2.0"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -74,8 +77,16 @@ typedef struct plp_config
 void plp_config_defaults(plp_config* config);
 
 /* Starts profiling. The calling thread becomes the main thread. Returns 0 on success, -1 when the capture file cannot be
-   created, the port cannot be opened, or profiling already runs. */
+   created, the port cannot be opened, or profiling already runs.
+
+   A connected viewer controls what it is sent, never what goes to the capture file:
+   - Stop capture (Unsubscribe) stops sending frames and markers until Start capture (Subscribe);
+   - the detail level gates scopes: Summary sends none, Frame the top PLP_FRAME_DETAIL_DEPTH levels, Full and Deep all;
+   - the thread mask leaves out the scopes of thread kinds it does not name;
+   - the threshold leaves out shorter scopes (this one applies to the file as well). */
 int plp_init(const plp_config* config);
+
+#define PLP_FRAME_DETAIL_DEPTH 4
 
 /* Writes the last frame, closes the capture file and the server. */
 void plp_shutdown(void);
@@ -109,6 +120,7 @@ typedef struct plp_stats
   uint64_t scopes_sent;
   uint64_t scopes_overflow; /* scopes deeper than 255 levels, which are ignored */
   uint64_t bytes_written;   /* bytes written to the capture file */
+  uint64_t bytes_sent;      /* bytes sent to live viewers */
 } plp_stats;
 
 void plp_get_stats(plp_stats* out_stats);
