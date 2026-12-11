@@ -8,12 +8,14 @@ Plasma Profiler is independent of PlasmaEngine2: it has its own codebase, releas
 
 | Folder | What |
 |---|---|
-| `Code/SDK` | client SDK: `plasma_profiler.h` + `plasma_profiler.c`, C99, no dependencies, MIT licensed |
+| `Code/SDK` | client SDK: `plasma_profiler.h` + `plasma_profiler.c`, C99, no dependencies, MIT licensed; optional header-only GPU timers `plasma_profiler_d3d12.h` and `plasma_profiler_vulkan.h` |
 | `Code/Capture` | `pprf` C++20 library: codec, capture model, statistics, digest, diff, Chrome trace and CSV export |
 | `Code/Tools/PlasmaProfilerCli` | `plasmaprof`, the headless capture tool |
 | `Code/Viewer` | `PlasmaProfiler`, the desktop viewer: opens `.plprof` captures and connects to a running application |
 | `External/PlasmaUI` | PlasmaUI, the UI library the viewer is built on (git submodule) |
-| `Code/Samples/SdkSample` | a plain C program instrumented with the SDK |
+| `Code/Samples/SdkSample` | a plain C program instrumented with the SDK, with memory categories and a simulated GPU |
+| `Code/Samples/GpuSampleD3D12` | a plain Direct3D 12 app timed with `plasma_profiler_d3d12.h`: two graphics passes, async compute and a copy queue |
+| `Code/Samples/GpuSampleVulkan` | the same scene in Vulkan, offscreen, timed with `plasma_profiler_vulkan.h`; needs the [Vulkan SDK](https://vulkan.lunarg.com) (`VULKAN_SDK`), and is skipped with the reason without it |
 | `Code/Tests/CaptureTest` | golden vectors, codec, analysis and SDK tests |
 
 ## Building
@@ -28,7 +30,7 @@ plasmabuild build PlasmaProfilerViewer
 Binaries/Windows_Development/CaptureTest.exe
 ```
 
-To build and check everything in one go, run `Tools/verify.ps1`. It builds every target, runs `CaptureTest`, runs `SdkSample` and every `plasmaprof` command on its capture, takes a viewer snapshot of every page, checks that Stop capture stops a live application from sending, and compiles the SDK at `-std=c99 -Wall -Wextra -pedantic -Werror` with gcc and clang under WSL when it is installed. It ends with one pass/fail summary and exits with 1 when a step failed; logs and snapshots go to `Output/Verify`.
+To build and check everything in one go, run `Tools/verify.ps1`. It builds every target, runs `CaptureTest`, runs `SdkSample` and every `plasmaprof` command on its capture, runs the GPU samples and checks that their queues overlap, takes viewer snapshots of every page, checks that Stop capture stops a live application from sending, and under WSL (when it is installed) compiles the SDK at `-std=c99 -Wall -Wextra -pedantic -Werror` and builds and runs `GpuSampleVulkan` with gcc and clang. It ends with one pass/fail summary and exits with 1 when a step failed; logs and snapshots go to `Output/Verify`.
 
 ```powershell
 powershell -NoProfile -File Tools/verify.ps1 [-PlasmaBuild <plasmabuild.exe>] [-SkipBuild] [-SkipLinux] [-Distro <wsl distribution>]
@@ -61,6 +63,50 @@ plp_shutdown();
 ```
 
 In C, use `PLP_SCOPE_BEGIN("Name")` / `PLP_SCOPE_END()`. Define `PLP_ENABLED=0` to compile all macros away.
+
+### GPU passes
+
+With Direct3D 12 or Vulkan and no GPU timer of your own, include the helper for your API next to `plasma_profiler.h` and create one context per queue. It writes timestamp queries around each pass, reads them back a few frames later and calibrates the GPU clock against the CPU clock:
+
+```cpp
+#include <plasma_profiler_d3d12.h> // or plasma_profiler_vulkan.h
+
+plp_d3d12_desc desc;
+plp_d3d12_desc_defaults(&desc);
+desc.device = device;
+desc.queue = graphicsQueue;
+desc.kind = PLP_GPU_GRAPHICS;          // PLP_GPU_COMPUTE, PLP_GPU_COPY
+plp_d3d12* gpu = plp_d3d12_create(&desc);
+
+PLP_FRAME();
+plp_d3d12_new_frame(gpu);
+uint32_t pass = plp_d3d12_begin(gpu, list, "Shadow maps");
+...                                     // record the pass
+plp_d3d12_end(gpu, list, pass);
+plp_d3d12_resolve(gpu, list);           // in the frame's last list on this queue
+```
+
+The Vulkan helper works the same way with `plp_vulkan_new_frame(gpu, cmd)` as the first command of the frame. It calibrates with `VK_KHR_calibrated_timestamps` or `VK_EXT_calibrated_timestamps` when the device has one enabled (`desc.calibrated_timestamps`), and otherwise with a host sync every few seconds. A transfer-only queue needs `hostQueryReset` enabled (`desc.host_query_reset`).
+
+An engine with its own timestamp queries reports them directly: `plp_gpu_calibrate(cpu_us, gpu_ticks, ticks_per_second)` once in a while, then `plp_gpu_pass(queue, "Name", begin_ticks, end_ticks, 0)` and optionally `plp_gpu_pass_counts(draws, dispatches, barriers)` for each pass. Wrap the passes of an earlier frame in `plp_gpu_frame(frame_index)` / `plp_gpu_frame(0)`, with the index `plp_frame_index()` returned when that frame was recorded. A frame's GPU time is how long at least one queue was busy, so async compute does not add to it.
+
+### Memory
+
+Name categories once, then report from your allocators:
+
+```cpp
+uint32_t meshes = plp_memory_category("Meshes", "Renderer"); // a child of "Renderer"
+plp_memory_alloc(meshes, bytes);   // in the allocator
+plp_memory_free(meshes, bytes);
+PLP_MEMORY("Audio", audioBytes);   // or set a category's total directly
+PLP_GPU_MEMORY("Textures", textureBytes);
+```
+
+The SDK sends one memory sample per frame, with what each category and its children hold, their peaks and their allocation counts. A live viewer receives it at the Full detail level; the capture file always has it.
+
+### Hitches
+
+A frame whose CPU time is more than twice `config.frame_budget_ms` is a hitch. The SDK names the main-thread scopes that took much longer than usual in it, and `plasmaprof digest` and the viewer's Hitches page list them.
 
 ## Viewer
 
