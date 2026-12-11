@@ -110,6 +110,15 @@ namespace
 
   constexpr std::uint32_t kInstanceSize = 80; // mat4 + vec4, std430
 
+  // a Vulkan structure with its type set and everything else zero
+  template <typename T>
+  T Init(VkStructureType type)
+  {
+    T value = {};
+    value.sType = type;
+    return value;
+  }
+
   [[noreturn]] void Fail(const char* what, VkResult result)
   {
     std::fprintf(stderr, "GpuSampleVulkan: %s failed (VkResult %d)\n", what, static_cast<int>(result));
@@ -228,7 +237,7 @@ namespace
   Buffer CreateBuffer(VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags flags, const std::vector<std::uint32_t>& families, std::uint64_t& gpuBytes)
   {
     Buffer b;
-    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    VkBufferCreateInfo bi = Init<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
     bi.size = bytes;
     bi.usage = usage;
     // shared by the queues without ownership transfers
@@ -238,7 +247,7 @@ namespace
     CHECK_VK(vkCreateBuffer(g_device, &bi, nullptr, &b.buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(g_device, b.buffer, &req);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkMemoryAllocateInfo ai = Init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, flags);
     CHECK_VK(vkAllocateMemory(g_device, &ai, nullptr, &b.memory));
@@ -266,7 +275,7 @@ namespace
   Image CreateImage(std::uint32_t width, std::uint32_t height, VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, std::uint64_t& gpuBytes)
   {
     Image img;
-    VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    VkImageCreateInfo ii = Init<VkImageCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = format;
     ii.extent = {width, height, 1};
@@ -279,12 +288,12 @@ namespace
     CHECK_VK(vkCreateImage(g_device, &ii, nullptr, &img.image));
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(g_device, img.image, &req);
-    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    VkMemoryAllocateInfo ai = Init<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     CHECK_VK(vkAllocateMemory(g_device, &ai, nullptr, &img.memory));
     CHECK_VK(vkBindImageMemory(g_device, img.image, img.memory, 0));
-    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    VkImageViewCreateInfo vi = Init<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
     vi.image = img.image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = format;
@@ -304,7 +313,7 @@ namespace
 
   VkShaderModule CreateShader(const std::uint32_t* code, std::size_t bytes)
   {
-    VkShaderModuleCreateInfo si = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    VkShaderModuleCreateInfo si = Init<VkShaderModuleCreateInfo>(VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO);
     si.codeSize = bytes;
     si.pCode = code;
     VkShaderModule module = VK_NULL_HANDLE;
@@ -399,7 +408,7 @@ int main(int argc, char** argv)
 
   // ---- instance and device ----
 
-  VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  VkApplicationInfo app = Init<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
   app.pApplicationName = "GpuSampleVulkan";
   app.apiVersion = VK_API_VERSION_1_2;
   std::vector<const char*> layers;
@@ -409,7 +418,7 @@ int main(int argc, char** argv)
     layers.push_back("VK_LAYER_KHRONOS_validation");
     instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
   }
-  VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+  VkInstanceCreateInfo ici = Init<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
   ici.pApplicationInfo = &app;
   ici.enabledLayerCount = static_cast<std::uint32_t>(layers.size());
   ici.ppEnabledLayerNames = layers.data();
@@ -422,7 +431,7 @@ int main(int argc, char** argv)
   if (options.validate)
   {
     auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
-    VkDebugUtilsMessengerCreateInfoEXT mi = {VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    VkDebugUtilsMessengerCreateInfoEXT mi = Init<VkDebugUtilsMessengerCreateInfoEXT>(VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT);
     mi.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
     mi.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
     mi.pfnUserCallback = OnValidation;
@@ -503,7 +512,7 @@ int main(int argc, char** argv)
   std::vector<VkDeviceQueueCreateInfo> queueInfos;
   const float priorities[4] = {1.0f, 1.0f, 1.0f, 1.0f};
   {
-    VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    VkDeviceQueueCreateInfo qi = Init<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
     qi.queueFamilyIndex = graphics.family;
     qi.queueCount = graphicsQueues;
     qi.pQueuePriorities = priorities;
@@ -533,10 +542,10 @@ int main(int argc, char** argv)
     calibrated = !deviceExtensions.empty();
   }
 
-  VkPhysicalDeviceVulkan12Features features12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+  VkPhysicalDeviceVulkan12Features features12 = Init<VkPhysicalDeviceVulkan12Features>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES);
   features12.timelineSemaphore = VK_TRUE;
   features12.hostQueryReset = VK_TRUE; // the transfer queue cannot reset queries in a command buffer
-  VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+  VkDeviceCreateInfo dci = Init<VkDeviceCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
   dci.pNext = &features12;
   dci.queueCreateInfoCount = static_cast<std::uint32_t>(queueInfos.size());
   dci.pQueueCreateInfos = queueInfos.data();
@@ -653,7 +662,7 @@ int main(int argc, char** argv)
     deps[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-    VkRenderPassCreateInfo rp = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    VkRenderPassCreateInfo rp = Init<VkRenderPassCreateInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
     rp.attachmentCount = 1;
     rp.pAttachments = &a;
     rp.subpassCount = 1;
@@ -703,7 +712,7 @@ int main(int argc, char** argv)
   VkFramebuffer shadowFramebuffer = VK_NULL_HANDLE;
   VkFramebuffer mainFramebuffer = VK_NULL_HANDLE;
   {
-    VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    VkFramebufferCreateInfo fi = Init<VkFramebufferCreateInfo>(VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
     fi.renderPass = shadowPass;
     fi.attachmentCount = 1;
     fi.pAttachments = &shadowMap.view;
@@ -724,7 +733,7 @@ int main(int argc, char** argv)
 
   VkSampler shadowSampler = VK_NULL_HANDLE;
   {
-    VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    VkSamplerCreateInfo si = Init<VkSamplerCreateInfo>(VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
     si.magFilter = VK_FILTER_LINEAR;
     si.minFilter = VK_FILTER_LINEAR;
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -742,14 +751,14 @@ int main(int argc, char** argv)
     b[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr};
     b[1] = {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT, nullptr};
     b[2] = {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &shadowSampler};
-    VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    VkDescriptorSetLayoutCreateInfo li = Init<VkDescriptorSetLayoutCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
     li.bindingCount = 3;
     li.pBindings = b;
     CHECK_VK(vkCreateDescriptorSetLayout(device, &li, nullptr, &setLayout));
   }
   VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
   {
-    VkPipelineLayoutCreateInfo pi = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    VkPipelineLayoutCreateInfo pi = Init<VkPipelineLayoutCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
     pi.setLayoutCount = 1;
     pi.pSetLayouts = &setLayout;
     CHECK_VK(vkCreatePipelineLayout(device, &pi, nullptr, &pipelineLayout));
@@ -761,14 +770,14 @@ int main(int argc, char** argv)
   VkDescriptorSet computeSets[kFramesInFlight] = {};
   {
     const VkDescriptorPoolSize sizes[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
-    VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    VkDescriptorPoolCreateInfo pi = Init<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
     pi.maxSets = 4;
     pi.poolSizeCount = 3;
     pi.pPoolSizes = sizes;
     CHECK_VK(vkCreateDescriptorPool(device, &pi, nullptr, &descriptorPool));
     const VkDescriptorSetLayout layouts[4] = {setLayout, setLayout, setLayout, setLayout};
     VkDescriptorSet sets[4];
-    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    VkDescriptorSetAllocateInfo ai = Init<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
     ai.descriptorPool = descriptorPool;
     ai.descriptorSetCount = 4;
     ai.pSetLayouts = layouts;
@@ -829,34 +838,34 @@ int main(int argc, char** argv)
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fsModule;
     stages[1].pName = "main";
-    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    VkPipelineVertexInputStateCreateInfo vi = Init<VkPipelineVertexInputStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO);
+    VkPipelineInputAssemblyStateCreateInfo ia = Init<VkPipelineInputAssemblyStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO);
     ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    VkPipelineViewportStateCreateInfo vp = Init<VkPipelineViewportStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO);
     vp.viewportCount = 1;
     vp.scissorCount = 1;
-    VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    VkPipelineRasterizationStateCreateInfo rs = Init<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
     rs.polygonMode = VK_POLYGON_MODE_FILL;
     rs.cullMode = VK_CULL_MODE_NONE;
     rs.lineWidth = 1.0f;
     rs.depthBiasEnable = VK_TRUE;
     rs.depthBiasConstantFactor = 1000.0f; // the D3D12 sample's DepthBias
     rs.depthBiasSlopeFactor = 1.5f;
-    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    VkPipelineMultisampleStateCreateInfo ms = Init<VkPipelineMultisampleStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineDepthStencilStateCreateInfo ds = Init<VkPipelineDepthStencilStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
     ds.depthTestEnable = VK_TRUE;
     ds.depthWriteEnable = VK_TRUE;
     ds.depthCompareOp = VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState blend = {};
     blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    VkPipelineColorBlendStateCreateInfo cb = Init<VkPipelineColorBlendStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO);
     const VkDynamicState dynamic[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
-    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    VkPipelineDynamicStateCreateInfo dy = Init<VkPipelineDynamicStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO);
     dy.dynamicStateCount = 2;
     dy.pDynamicStates = dynamic;
 
-    VkGraphicsPipelineCreateInfo pi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    VkGraphicsPipelineCreateInfo pi = Init<VkGraphicsPipelineCreateInfo>(VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO);
     pi.stageCount = 1; // depth only
     pi.pStages = stages;
     pi.pVertexInputState = &vi;
@@ -879,7 +888,7 @@ int main(int argc, char** argv)
     pi.renderPass = mainPass;
     CHECK_VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pi, nullptr, &mainPipeline));
 
-    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    VkComputePipelineCreateInfo ci = Init<VkComputePipelineCreateInfo>(VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
     ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.module = csModule;
@@ -894,11 +903,11 @@ int main(int argc, char** argv)
   VkCommandBuffer commands[3][kFramesInFlight] = {};
   for (int q = 0; q < 3; ++q)
   {
-    VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    VkCommandPoolCreateInfo pi = Init<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
     pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pi.queueFamilyIndex = queues[q]->family;
     CHECK_VK(vkCreateCommandPool(device, &pi, nullptr, &pools[q]));
-    VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    VkCommandBufferAllocateInfo ai = Init<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
     ai.commandPool = pools[q];
     ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     ai.commandBufferCount = kFramesInFlight;
@@ -909,9 +918,9 @@ int main(int argc, char** argv)
   VkSemaphore graphicsDone = VK_NULL_HANDLE, computeDone = VK_NULL_HANDLE, transferDone = VK_NULL_HANDLE;
   for (VkSemaphore* s : {&graphicsDone, &computeDone, &transferDone})
   {
-    VkSemaphoreTypeCreateInfo ti = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    VkSemaphoreTypeCreateInfo ti = Init<VkSemaphoreTypeCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
     ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
-    VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkSemaphoreCreateInfo si = Init<VkSemaphoreCreateInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
     si.pNext = &ti;
     CHECK_VK(vkCreateSemaphore(device, &si, nullptr, s));
   }
@@ -919,12 +928,12 @@ int main(int argc, char** argv)
   const auto submit = [&](VkQueue queue, VkCommandBuffer cmd, std::uint32_t waitCount, const VkSemaphore* waits, const std::uint64_t* waitValues,
                           const VkPipelineStageFlags* waitStages, VkSemaphore signal, std::uint64_t signalValue)
   {
-    VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    VkTimelineSemaphoreSubmitInfo ti = Init<VkTimelineSemaphoreSubmitInfo>(VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
     ti.waitSemaphoreValueCount = waitCount;
     ti.pWaitSemaphoreValues = waitValues;
     ti.signalSemaphoreValueCount = signal ? 1 : 0;
     ti.pSignalSemaphoreValues = &signalValue;
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    VkSubmitInfo si = Init<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     si.pNext = &ti;
     si.waitSemaphoreCount = waitCount;
     si.pWaitSemaphores = waits;
@@ -939,7 +948,7 @@ int main(int argc, char** argv)
   const auto begin = [](VkCommandBuffer cmd)
   {
     CHECK_VK(vkResetCommandBuffer(cmd, 0));
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkCommandBufferBeginInfo bi = Init<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     CHECK_VK(vkBeginCommandBuffer(cmd, &bi));
   };
@@ -976,7 +985,7 @@ int main(int argc, char** argv)
     begin(cmd);
     const VkBufferCopy region = {0, 0, kConstantsSize};
     vkCmdCopyBuffer(cmd, upload[1].buffer, constants[1].buffer, 1, &region);
-    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    VkMemoryBarrier mb = Init<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
     mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -1009,7 +1018,7 @@ int main(int argc, char** argv)
       {
         const VkSemaphore sems[3] = {graphicsDone, computeDone, transferDone};
         const std::uint64_t values[3] = {frame - 1, frame - 1, frame - 1};
-        VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
+        VkSemaphoreWaitInfo wi = Init<VkSemaphoreWaitInfo>(VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO);
         wi.semaphoreCount = 3;
         wi.pSemaphores = sems;
         wi.pValues = values;
@@ -1072,7 +1081,7 @@ int main(int argc, char** argv)
       {
         VkClearValue clear = {};
         clear.depthStencil.depth = 1.0f;
-        VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        VkRenderPassBeginInfo rb = Init<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
         rb.renderPass = shadowPass;
         rb.framebuffer = shadowFramebuffer;
         rb.renderArea.extent = {kShadowSize, kShadowSize};
@@ -1096,7 +1105,7 @@ int main(int argc, char** argv)
         VkClearValue clears[2] = {};
         clears[0].color = {{0.06f, 0.07f, 0.09f, 1.0f}};
         clears[1].depthStencil.depth = 1.0f;
-        VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        VkRenderPassBeginInfo rb = Init<VkRenderPassBeginInfo>(VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
         rb.renderPass = mainPass;
         rb.framebuffer = mainFramebuffer;
         rb.renderArea.extent = {kWidth, kHeight};
