@@ -673,3 +673,396 @@ TEST(SdkFallsBackToTheNextPort)
   WSACleanup();
 #endif
 }
+
+namespace
+{
+  /// A fake GPU clock for the tests: 10 ticks per SDK microsecond, 5000 ticks ahead.
+  std::uint64_t Ticks(std::uint64_t us) { return us * 10 + 5000; }
+
+  const GpuPass* FindPass(const Capture& capture, const FrameRecord& f, const char* name)
+  {
+    for (const GpuPacket& p : f.gpu)
+    {
+      for (const GpuPass& pass : p.passes)
+      {
+        if (capture.GetString(pass.nameId) == name)
+          return &pass;
+      }
+    }
+    return nullptr;
+  }
+} // namespace
+
+// An engine with its own GPU timer fills the GPU page with plp_gpu_calibrate, plp_gpu_pass and plp_gpu_pass_counts.
+// Results arrive two frames late; the frame is sent first as waiting for GPU timing and again with its GPU time.
+TEST(SdkGpuPassesFromOwnTimer)
+{
+  const std::filesystem::path path = TempCapture("plasma_profiler_gpu_test.plprof");
+  std::filesystem::remove(path);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  const std::string pathString = path.string();
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  // without a calibration point a pass cannot be placed in time
+  plp_gpu_pass(PLP_GPU_GRAPHICS, "Too early", 0, 10, 0);
+
+  const std::uint64_t base = plp_time_us();
+  plp_gpu_calibrate(base, Ticks(base), 10000000);
+
+  struct Recorded
+  {
+    std::uint64_t frame;
+    std::uint64_t us;
+  };
+  std::vector<Recorded> recorded;
+  for (int i = 0; i < 12; ++i)
+  {
+    PLP_FRAME();
+    recorded.push_back({plp_frame_index(), plp_time_us()});
+    Spin(std::chrono::microseconds(300));
+
+    if (recorded.size() > 2)
+    {
+      const Recorded r = recorded[recorded.size() - 3];
+      plp_gpu_frame(r.frame);
+      plp_gpu_pass(PLP_GPU_GRAPHICS, "Shadows", Ticks(r.us + 100), Ticks(r.us + 600), 0);
+      plp_gpu_pass_counts(12, 0, 3);
+      plp_gpu_pass(PLP_GPU_GRAPHICS, "Lighting", Ticks(r.us + 600), Ticks(r.us + 1400), 0);
+      plp_gpu_pass(PLP_GPU_COMPUTE, "Simulate", Ticks(r.us + 200), Ticks(r.us + 900), 0);
+      plp_gpu_pass_counts(0, 8, 1);
+      plp_gpu_frame(0);
+    }
+  }
+
+  // without plp_gpu_frame, a pass belongs to the frame during which it began
+  const std::uint64_t current = plp_frame_index();
+  const std::uint64_t now = plp_time_us();
+  plp_gpu_pass(PLP_GPU_COPY, "Upload", Ticks(now), Ticks(now + 50), 0);
+
+  plp_stats stats;
+  plp_get_stats(&stats);
+  plp_shutdown();
+  plp_get_stats(&stats);
+
+  CHECK_EQ(stats.gpu_passes_dropped, 1u);
+  CHECK_EQ(stats.gpu_passes_sent, 10u * 3u + 1u);
+
+  const std::optional<Capture> capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (!capture)
+    return;
+
+  for (std::size_t i = 0; i < recorded.size(); ++i)
+  {
+    const FrameRecord* f = capture->FindFrame(recorded[i].frame);
+    CHECK(f != nullptr);
+    if (!f)
+      continue;
+
+    if (i + 2 >= recorded.size())
+    {
+      // its results never arrived; the last frame has the one pass placed by time
+      CHECK(FindPass(*capture, *f, "Shadows") == nullptr);
+      CHECK_EQ(f->gpu.empty(), recorded[i].frame != current);
+      CHECK_EQ((f->frame.flags & FrameFlags::GpuPending) != 0, recorded[i].frame != current);
+      continue;
+    }
+
+    const std::uint64_t at = recorded[i].us - f->frame.beginUs;
+    const GpuPass* shadows = FindPass(*capture, *f, "Shadows");
+    const GpuPass* lighting = FindPass(*capture, *f, "Lighting");
+    const GpuPass* simulate = FindPass(*capture, *f, "Simulate");
+    CHECK(shadows && lighting && simulate);
+    if (!shadows || !lighting || !simulate)
+      continue;
+
+    CHECK_EQ(shadows->beginDeltaUs, at + 100);
+    CHECK_EQ(shadows->durationUs, 500u);
+    CHECK_EQ(shadows->draws, 12u);
+    CHECK_EQ(shadows->barriers, 3u);
+    CHECK(shadows->queue == GpuQueue::Graphics);
+    CHECK_EQ(lighting->draws, 0u);
+    CHECK(simulate->queue == GpuQueue::Compute);
+    CHECK_EQ(simulate->beginDeltaUs, at + 200);
+    CHECK_EQ(simulate->durationUs, 700u);
+    CHECK_EQ(simulate->dispatches, 8u);
+
+    // the GPU frame spans the first pass's begin to the last pass's end, async compute overlapping
+    CHECK_EQ(f->frame.gpuUs, 1300u);
+    CHECK((f->frame.flags & FrameFlags::GpuPending) == 0);
+  }
+
+  const FrameRecord* last = capture->FindFrame(current);
+  CHECK(last != nullptr && FindPass(*capture, *last, "Upload") != nullptr);
+
+  const std::vector<ScopeStats> gpu = AggregateGpu(*capture);
+  CHECK(Find(gpu, "Shadows") && Find(gpu, "Lighting") && Find(gpu, "Simulate") && Find(gpu, "Upload"));
+  CHECK(Find(gpu, "Too early") == nullptr);
+
+  std::filesystem::remove(path);
+}
+
+// Memory categories form a tree whose parents include their children; allocator hooks count allocations. One Memory
+// packet goes out per frame.
+TEST(SdkMemoryCategories)
+{
+  const std::filesystem::path path = TempCapture("plasma_profiler_memory_test.plprof");
+  std::filesystem::remove(path);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  const std::string pathString = path.string();
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  const std::uint32_t renderer = plp_memory_category("Test Renderer", nullptr);
+  const std::uint32_t textures = plp_memory_category("Test Textures", "Test Renderer");
+  const std::uint32_t meshes = plp_memory_category("Test Meshes", "Test Renderer");
+  CHECK(renderer != 0 && textures != 0 && meshes != 0 && textures != meshes);
+  CHECK_EQ(plp_memory_category("Test Textures", "Test Renderer"), textures);
+
+  const int frames = 10;
+  for (int i = 0; i < frames; ++i)
+  {
+    PLP_FRAME();
+    plp_memory_alloc(textures, 1024);
+    if (i == 0)
+      plp_memory_alloc(meshes, 8192);
+    if (i == 5)
+      plp_memory_free(meshes, 8192);
+    PLP_MEMORY("Test Audio", 4096 * (i + 1));
+    PLP_GPU_MEMORY("Test Render targets", 8u << 20);
+  }
+
+  plp_stats stats;
+  plp_shutdown();
+  plp_get_stats(&stats);
+  CHECK_EQ(stats.memory_packets_sent, static_cast<std::uint64_t>(frames + 1));
+
+  const std::optional<Capture> capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (!capture)
+    return;
+
+  CHECK_EQ(capture->GetMemory().size(), static_cast<std::size_t>(frames + 1));
+  if (capture->GetMemory().empty())
+    return;
+
+  const MemoryPacket& m = capture->GetMemory().back();
+  CHECK_EQ(m.frameIndex, static_cast<std::uint64_t>(frames + 1));
+  const auto find = [&](const char* name) -> const AllocatorSample*
+  {
+    for (const AllocatorSample& a : m.allocators)
+    {
+      if (capture->GetString(a.nameId) == name)
+        return &a;
+    }
+    return nullptr;
+  };
+  const AllocatorSample* r = find("Test Renderer");
+  const AllocatorSample* t = find("Test Textures");
+  const AllocatorSample* me = find("Test Meshes");
+  const AllocatorSample* audio = find("Test Audio");
+  CHECK(r && t && me && audio);
+  if (!r || !t || !me || !audio)
+    return;
+
+  CHECK_EQ(t->liveBytes, 10u * 1024u);
+  CHECK_EQ(t->allocs, 10u);
+  CHECK_EQ(t->liveAllocations, 10u);
+  CHECK_EQ(t->parentAllocatorId, r->allocatorId);
+  CHECK_EQ(t->parentNameId, r->nameId);
+  CHECK_EQ(me->liveBytes, 0u);
+  CHECK_EQ(me->frees, 1u);
+  CHECK_EQ(me->peakBytes, 8192u);
+  CHECK_EQ(r->liveBytes, 10u * 1024u); // the children's bytes
+  CHECK_EQ(r->peakBytes, 6u * 1024u + 8192u); // in the frame the meshes were freed, just before: peaks are exact
+  CHECK_EQ(r->parentAllocatorId, 0u);
+  CHECK_EQ(audio->liveBytes, 4096u * 10u);
+  CHECK(m.gpu.size() == 1 && capture->GetString(m.gpu[0].categoryId) == "Test Render targets" && m.gpu[0].bytes == (8u << 20));
+
+  const std::string digest = WriteDigest(*capture);
+  CHECK(digest.find("## Memory") != std::string::npos);
+  CHECK(digest.find("Test Render targets") != std::string::npos);
+
+  std::filesystem::remove(path);
+}
+
+// A frame longer than twice the budget is sent as a hitch, flagged and named by its culprit; the CLI digest lists the
+// same frames the viewer flags.
+TEST(SdkSendsHitches)
+{
+  const std::filesystem::path path = TempCapture("plasma_profiler_hitch_test.plprof");
+  std::filesystem::remove(path);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.frame_budget_ms = 2.0;
+  const std::string pathString = path.string();
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  std::vector<std::uint64_t> stalled;
+  for (int i = 0; i < 40; ++i)
+  {
+    PLP_FRAME();
+    PLP_SCOPE("Frame");
+    {
+      PLP_SCOPE("Work");
+      Spin(std::chrono::microseconds(500));
+    }
+    if (i == 20 || i == 30)
+    {
+      stalled.push_back(plp_frame_index());
+      PLP_SCOPE("Stall");
+      Spin(std::chrono::microseconds(6000));
+    }
+  }
+  plp_shutdown();
+
+  const std::optional<Capture> capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (!capture)
+    return;
+
+  // the hitches are exactly the frames the viewer would flag: CPU time above twice the budget
+  std::vector<std::uint64_t> slow, hitches;
+  for (const FrameRecord& f : capture->GetFrames())
+  {
+    const bool over = f.frame.cpuUs / 1000.0 > capture->GetHello().frameBudgetMs * 2.0;
+    if (over)
+      slow.push_back(f.frame.frameIndex);
+    CHECK_EQ(over, (f.frame.flags & FrameFlags::Hitch) != 0);
+  }
+  for (const Hitch& h : capture->GetHitches())
+    hitches.push_back(h.frameIndex);
+  CHECK(slow == hitches);
+
+  for (const std::uint64_t index : stalled)
+  {
+    const auto it = std::find_if(capture->GetHitches().begin(), capture->GetHitches().end(), [&](const Hitch& h) { return h.frameIndex == index; });
+    CHECK(it != capture->GetHitches().end());
+    if (it == capture->GetHitches().end())
+      continue;
+    CHECK_EQ(capture->GetString(it->culprits[0].nameId), "Stall");
+    CHECK(it->culprits[0].ms >= 6.0f);
+    CHECK(it->frameMs >= 6.0f);
+  }
+
+  const std::string digest = WriteDigest(*capture);
+  CHECK(digest.find("## Hitches (" + std::to_string(hitches.size()) + ")") != std::string::npos);
+  CHECK(digest.find("Stall") != std::string::npos);
+
+  std::filesystem::remove(path);
+}
+
+// What a viewer is sent follows its detail level: GPU passes from Frame up, memory from Full up. The file gets both.
+TEST(SdkDetailGatesGpuAndMemory)
+{
+  const std::uint16_t port = 18125;
+  const std::filesystem::path path = TempCapture("plasma_profiler_gating_test.plprof");
+  std::filesystem::remove(path);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = port;
+  const std::string pathString = path.string();
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+#if defined(_WIN32)
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+
+  const Socket s = ConnectToSdk(port, 300);
+  CHECK(s != InvalidSocket);
+
+  const std::uint64_t base = plp_time_us();
+  plp_gpu_calibrate(base, Ticks(base), 10000000);
+  const std::uint32_t pool = plp_memory_category("Gating pool", nullptr);
+
+  struct Phase
+  {
+    Detail detail;
+    std::uint64_t first = 0;
+    std::uint64_t last = 0;
+  };
+  Phase phases[] = {{Detail::Summary}, {Detail::Frame}, {Detail::Full}};
+  for (Phase& phase : phases)
+  {
+    std::vector<std::uint8_t> control;
+    Subscribe subscribe;
+    subscribe.detail = phase.detail;
+    Writer(control).Write(subscribe);
+    SendControl(s, control);
+
+    phase.first = plp_frame_index();
+    for (int i = 0; i < 10; ++i)
+    {
+      PLP_FRAME();
+      const std::uint64_t now = plp_time_us();
+      plp_gpu_pass(PLP_GPU_GRAPHICS, "Gated pass", Ticks(now), Ticks(now + 20), 0);
+      plp_memory_alloc(pool, 64);
+      Spin(std::chrono::microseconds(100));
+    }
+    phase.last = plp_frame_index();
+    SettledBytesSent();
+  }
+  PLP_FRAME();
+  PLP_FRAME();
+  SettledBytesSent();
+
+  Capture live;
+  for (;;)
+  {
+    char buffer[65536];
+    const int received = static_cast<int>(recv(s, buffer, sizeof(buffer), 0));
+    if (received <= 0)
+      break;
+    live.Feed(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(buffer), static_cast<std::size_t>(received)));
+  }
+  CloseSocket(s);
+#if defined(_WIN32)
+  WSACleanup();
+#endif
+  plp_shutdown();
+
+  // a change of detail applies from the next frame sent: leave two frames of margin at each end of a phase
+  for (const Phase& phase : phases)
+  {
+    std::size_t frames = 0, withGpu = 0, withMemory = 0;
+    for (std::uint64_t index = phase.first + 2; index + 2 <= phase.last; ++index)
+    {
+      const FrameRecord* f = live.FindFrame(index);
+      if (!f || !f->hasFramePacket)
+        continue;
+      ++frames;
+      withGpu += f->gpu.empty() ? 0 : 1;
+      for (const MemoryPacket& m : live.GetMemory())
+        withMemory += m.frameIndex == index ? 1 : 0;
+    }
+    std::printf("  detail %d: %zu frames, %zu with GPU passes, %zu with memory\n", static_cast<int>(phase.detail), frames, withGpu, withMemory);
+    CHECK(frames >= 5);
+    CHECK_EQ(withGpu, phase.detail == Detail::Summary ? 0u : frames);
+    CHECK_EQ(withMemory, phase.detail == Detail::Full ? frames : 0u);
+  }
+
+  const std::optional<Capture> file = Capture::Load(path);
+  CHECK(file.has_value());
+  if (file)
+  {
+    CHECK_EQ(file->GetMemory().size(), file->GetFrames().size());
+    std::size_t withGpu = 0;
+    for (const FrameRecord& f : file->GetFrames())
+      withGpu += f.gpu.empty() ? 0 : 1;
+    CHECK(withGpu >= 30u);
+  }
+  std::filesystem::remove(path);
+}

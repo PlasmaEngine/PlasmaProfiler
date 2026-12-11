@@ -19,6 +19,10 @@
  *
  *   plp_shutdown();
  *
+ * GPU timing, memory and hitches need no extra files: any engine with its own GPU timer reports passes with plp_gpu_pass.
+ * The optional helper headers plasma_profiler_d3d12.h and plasma_profiler_vulkan.h time passes with timestamp queries
+ * for apps that have no timer of their own.
+ *
  * Define PLP_ENABLED to 0 to compile every macro to nothing. On Windows, link ws2_32.lib.
  *
  * MIT License, Copyright (c) 2026 Plasma Technology. See SDK/LICENSE.
@@ -36,7 +40,7 @@
 #define PLP_DEFAULT_PORT 8086
 
 /* The SDK names itself and its version in Hello, so a viewer knows which live controls it honours. */
-#define PLP_SDK_VERSION_STRING "0.2.0"
+#define PLP_SDK_VERSION_STRING "0.3.0"
 
 #ifdef __cplusplus
 extern "C" {
@@ -114,6 +118,75 @@ void plp_marker(plp_marker_category category, const char* text);
 /* 1 while a viewer is connected. */
 int plp_is_connected(void);
 
+/* ---- time ---- */
+
+/* The SDK's clock in microseconds: QueryPerformanceCounter on Windows, CLOCK_MONOTONIC elsewhere. GPU calibration
+   points are given on this clock. */
+uint64_t plp_time_us(void);
+
+/* Index of the frame now running (the one the next PLP_FRAME closes). GPU helpers store it with the commands they
+   record, so the passes are reported for the frame that recorded them. */
+uint64_t plp_frame_index(void);
+
+/* ---- GPU timing ----
+   For engines with their own GPU timer: report each pass with its GPU timestamps; the SDK converts them to CPU time with
+   the latest calibration point and sends them with the frame they belong to. GPU results arrive a few frames late; the
+   frame is sent first, flagged as waiting for GPU timing, and again once its passes are in. */
+
+typedef enum plp_gpu_queue
+{
+  PLP_GPU_GRAPHICS = 0,
+  PLP_GPU_COMPUTE = 1,
+  PLP_GPU_COPY = 2
+} plp_gpu_queue;
+
+/* Flags of plp_gpu_pass. */
+#define PLP_GPU_PASS_NO_TIMING 1u /* the pass ran but has no GPU time; it is listed, not drawn */
+#define PLP_GPU_PASS_VIEW 2u      /* encloses the passes of one view (a camera or a shadow cascade) */
+
+/* Maps GPU timestamps to the SDK clock: 'gpu_ticks' on the GPU clock was 'cpu_us' on plp_time_us(), and the GPU clock
+   runs at 'ticks_per_second'. Call it once before the first pass and again every second or so, since the clocks drift.
+   The point applies to every queue that has none of its own. */
+void plp_gpu_calibrate(uint64_t cpu_us, uint64_t gpu_ticks, uint64_t ticks_per_second);
+
+/* The same for one queue, for GPUs whose queues have clocks of their own (D3D12 calibrates per queue). */
+void plp_gpu_calibrate_queue(plp_gpu_queue queue, uint64_t cpu_us, uint64_t gpu_ticks, uint64_t ticks_per_second);
+
+/* Optional: the passes reported next belong to frame 'frame_index' (plp_frame_index() when they were recorded), until
+   the next call. Without it, or after plp_gpu_frame(0), a pass belongs to the frame during which it began on the GPU. */
+void plp_gpu_frame(uint64_t frame_index);
+
+/* Reports one GPU pass. 'name' is copied; plp_gpu_pass_id takes a plp_string id instead. Passes reported before the
+   first calibration point cannot be placed in time and are dropped (plp_stats.gpu_passes_dropped). */
+void plp_gpu_pass(plp_gpu_queue queue, const char* name, uint64_t begin_ticks, uint64_t end_ticks, uint32_t flags);
+void plp_gpu_pass_id(plp_gpu_queue queue, uint32_t name_id, uint64_t begin_ticks, uint64_t end_ticks, uint32_t flags);
+
+/* Draw, dispatch and barrier counts of the pass reported last. */
+void plp_gpu_pass_counts(uint32_t draws, uint32_t dispatches, uint32_t barriers);
+
+/* ---- memory ----
+   One Memory packet per frame carries every category: to the capture file always, to a live viewer at the Full and
+   Deep detail levels. Categories form a tree; a category's bytes include its children's. */
+
+#define PLP_MAX_MEMORY_CATEGORIES 256
+
+/* Returns the id of a CPU memory category for the allocator hooks below, creating it under 'parent' (NULL for a top
+   level category; a parent that does not exist yet is created at the top level). 0 when there are too many. */
+uint32_t plp_memory_category(const char* name, const char* parent);
+
+/* Sets the bytes a category holds, for engines that keep their own totals. Creates a top level category when needed. */
+void plp_memory(const char* category, uint64_t bytes);
+
+/* Allocator hooks: call them from an allocator with a category id from plp_memory_category. Cheap and thread safe;
+   they also count allocations and frees, and keep the peak exact even for memory freed between two frames. */
+void plp_memory_alloc(uint32_t category, uint64_t bytes);
+void plp_memory_free(uint32_t category, uint64_t bytes);
+
+/* Sets the bytes of a GPU memory category, e.g. "Textures" or "Render targets". */
+void plp_gpu_memory(const char* category, uint64_t bytes);
+
+/* ---- statistics ---- */
+
 typedef struct plp_stats
 {
   uint64_t frames_sent;     /* frames encoded since plp_init */
@@ -123,6 +196,10 @@ typedef struct plp_stats
   uint64_t bytes_written;   /* bytes written to the capture file */
   uint64_t bytes_sent;      /* bytes sent to live viewers */
   uint16_t listen_port;     /* the port the live server is bound to; 0 without a server */
+  uint64_t gpu_passes_sent;
+  uint64_t gpu_passes_dropped; /* passes without a calibration point, for frames too old, or past the buffer */
+  uint64_t hitches_sent;       /* frames longer than twice the budget, sent as Hitch packets */
+  uint64_t memory_packets_sent;
 } plp_stats;
 
 void plp_get_stats(plp_stats* out_stats);
@@ -140,6 +217,8 @@ void plp_get_stats(plp_stats* out_stats);
 #  define PLP_THREAD_NAME(name, kind) plp_set_thread_name(name, kind)
 #  define PLP_COUNTER(name, value) plp_counter(name, (double)(value))
 #  define PLP_MARKER(category, text) plp_marker(category, text)
+#  define PLP_MEMORY(category, bytes) plp_memory(category, (uint64_t)(bytes))
+#  define PLP_GPU_MEMORY(category, bytes) plp_gpu_memory(category, (uint64_t)(bytes))
 
 /* The string id is looked up once per call site and cached. */
 #  define PLP_SCOPE_BEGIN(name)                                        \
@@ -174,6 +253,8 @@ struct plp_scope_guard
 #  define PLP_THREAD_NAME(name, kind)
 #  define PLP_COUNTER(name, value)
 #  define PLP_MARKER(category, text)
+#  define PLP_MEMORY(category, bytes)
+#  define PLP_GPU_MEMORY(category, bytes)
 #  define PLP_SCOPE_BEGIN(name)
 #  define PLP_SCOPE_END()
 #  define PLP_SCOPE(name)
