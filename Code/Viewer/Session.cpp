@@ -2,6 +2,7 @@
 #include <Viewer/Session.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 
 namespace ppv
@@ -11,6 +12,47 @@ namespace ppv
     constexpr std::size_t kMedianSampleFrames = 240;
     constexpr std::size_t kMaxDerivedHitches = 500;
     constexpr double kLiveRecomputeSeconds = 1.0;
+
+    /// What sent the stream, as far as Hello tells.
+    struct Producer
+    {
+      bool sdk = false;    ///< the Plasma Profiler SDK
+      int version[3] = {}; ///< the SDK's version; 0.0.0 for SDKs that predate the producer field
+      std::string name;    ///< for messages, e.g. "the Plasma Profiler SDK 0.2.0"
+    };
+
+    Producer IdentifyProducer(const pprf::Hello& hello)
+    {
+      constexpr std::string_view kSdk = "PlasmaProfilerSdk ";
+      Producer p;
+      const std::string_view producer = hello.producer;
+      if (producer.substr(0, kSdk.size()) == kSdk)
+      {
+        p.sdk = true;
+        const char* cur = producer.data() + kSdk.size();
+        const char* const end = producer.data() + producer.size();
+        for (int& part : p.version)
+        {
+          cur = std::from_chars(cur, end, part).ptr;
+          if (cur == end || *cur != '.')
+            break;
+          ++cur;
+        }
+        p.name = "the Plasma Profiler SDK " + std::string(producer.substr(kSdk.size()));
+      }
+      else if (producer.empty() && hello.qpcFrequency == 1'000'000 && hello.gpuCount == 0)
+      {
+        // SDKs before 0.2.0 named nobody, counted in microseconds and had no GPU support
+        p.sdk = true;
+        p.name = "a Plasma Profiler SDK older than 0.2.0";
+      }
+      return p;
+    }
+
+    bool AtLeast(const Producer& p, int major, int minor)
+    {
+      return p.version[0] > major || (p.version[0] == major && p.version[1] >= minor);
+    }
 
     /// Forwards a decoded stream to the capture. While the capture is stopped, frame data is dropped and only the tables
     /// that later packets refer to (strings, threads, modules, symbols, stacks, objects) are kept.
@@ -242,10 +284,43 @@ namespace ppv
     Send(buffer);
   }
 
+  std::string Session::WhyUnsupported(LiveControl control) const
+  {
+    // an application from elsewhere (the engine, another tool) is trusted with every control
+    if (!m_client || !cap.HasHello())
+      return {};
+    const Producer producer = IdentifyProducer(cap.GetHello());
+    if (!producer.sdk)
+      return {};
+
+    const auto& counts = cap.GetPacketCounts();
+    switch (control)
+    {
+      case LiveControl::Capture:
+        if (!AtLeast(producer, 0, 2))
+          return "This application uses " + producer.name + ", which keeps sending after Stop capture. Update its SDK to stop it from here.";
+        return {};
+      case LiveControl::Detail:
+        if (!AtLeast(producer, 0, 2))
+          return "This application uses " + producer.name + ", which ignores the detail level and always sends every scope. Update its SDK to change it from here.";
+        return {};
+      case LiveControl::DeepDetail:
+        if (counts[static_cast<std::uint8_t>(pprf::PacketType::DeepStatus)] == 0 && counts[static_cast<std::uint8_t>(pprf::PacketType::Samples)] == 0)
+          return "This application uses " + producer.name + ", which has no Deep level yet. It sends the same as Full.";
+        return {};
+      case LiveControl::Leaks:
+        if (counts[static_cast<std::uint8_t>(pprf::PacketType::LeakReport)] == 0)
+          return "This application uses " + producer.name + ", which does not track allocations yet, so it cannot mark them or run leak cycles.";
+        return {};
+    }
+    return {};
+  }
+
   void Session::SetDetail(pprf::Detail newDetail)
   {
     detail = newDetail;
-    if (!m_client || State() != LiveState::Connected)
+    // a stopped capture stays stopped: the level is sent with the next Start capture
+    if (!m_client || !capturing || State() != LiveState::Connected)
       return;
     std::vector<std::uint8_t> buffer;
     pprf::Subscribe subscribe;

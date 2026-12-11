@@ -325,6 +325,21 @@ namespace ppv
     b.AddRectOutline(rect, m_Theme.m_Line, 1.0f, plUiTheme::Slant(8.0f));
   }
 
+  void ViewerApp::ExplainDisabled(const plUiRect& rect, std::string_view key, std::string_view why)
+  {
+    if (why.empty())
+      return;
+    const plUiId id = m_Ui.GetId(SV(key));
+    m_Ui.ButtonBehavior(id, rect); // only for the hover; the control is disabled, so a click does nothing
+    m_Ui.Tooltip(id, SV(why));
+  }
+
+  plUiRect ViewerApp::LastToolButtonRight(float rightBefore, float rightAfter, float y)
+  {
+    // ToolButtonRight draws at [rightAfter + 8, rightBefore) and leaves an 8 px gap
+    return plUiRect(rightAfter + 8.0f, y, rightBefore - rightAfter - 8.0f, 28.0f);
+  }
+
   void ViewerApp::EmptyState(const plUiRect& rect, std::string_view title, std::string_view body)
   {
     const float cy = rect.y + rect.height * 0.42f;
@@ -529,7 +544,7 @@ namespace ppv
     m_Actions.Add("live.connect", "Connect to an application\xE2\x80\xA6", plUiShortcut(plUiKey::L, true), [this] { m_ConnectDialog.Open("Connect to an application", "Address of the application (host:port). The default port is 8086.", "localhost:8086"); });
     m_Actions.Add("live.capture", "Stop or start capturing", plUiShortcut(plUiKey::F5), [this]
       {
-        if (m_Session && m_Session->IsLive())
+        if (m_Session && m_Session->IsLive() && m_Session->WhyUnsupported(LiveControl::Capture).empty())
           m_Session->capturing ? m_Session->StopCapture() : m_Session->StartCapture();
       });
     m_Actions.Add("live.pause", "Pause the view or follow the newest frame", plUiShortcut(plUiKey::Space), [this]
@@ -599,7 +614,7 @@ namespace ppv
     const bool bLive = m_Session && m_Session->IsLive();
     m_Actions.Find("file.save")->m_bEnabled = bHasFrames;
     m_Actions.Find("file.close")->m_bEnabled = m_Session != nullptr;
-    m_Actions.Find("live.capture")->m_bEnabled = bLive && m_Session->State() == LiveState::Connected;
+    m_Actions.Find("live.capture")->m_bEnabled = bLive && m_Session->State() == LiveState::Connected && m_Session->WhyUnsupported(LiveControl::Capture).empty();
     m_Actions.Find("live.pause")->m_bEnabled = bLive;
     m_Actions.Find("live.bookmark")->m_bEnabled = bLive && m_Session->State() == LiveState::Connected;
     m_Actions.Find("view.budget")->m_bEnabled = m_Session != nullptr;
@@ -751,18 +766,23 @@ namespace ppv
       if (ToolButtonRight(right, by, "Bookmark", plUiButtonStyle::Quiet, !bConnected || !s.capturing))
         m_Actions.Trigger("live.bookmark");
 
-      // Stop capture: the application stops sending and nothing more is stored, but every frame so far stays.
+      // Stop capture: the application stops sending and nothing more is stored, but every frame so far stays. An
+      // application that would keep sending gets the button greyed out, with the reason as its tooltip.
+      const std::string whyCapture = s.WhyUnsupported(LiveControl::Capture);
+      const float captureRight = right;
       if (s.capturing)
       {
-        if (ToolButtonRight(right, by, "Stop capture", plUiButtonStyle::Secondary, !bConnected, plUiIcons::kStop))
+        if (ToolButtonRight(right, by, "Stop capture", plUiButtonStyle::Secondary, !bConnected || !whyCapture.empty(), plUiIcons::kStop))
         {
           s.StopCapture();
           Toast("Capture stopped. " + FmtCount(s.FrameCount()) + " frames are kept and can still be inspected or saved.");
         }
-        m_Ui.SetTooltip("Stop taking frames so memory stops growing. The frames so far stay.");
+        m_Ui.SetTooltip("The application stops sending frames, so memory stops growing. The frames so far stay.");
       }
-      else if (ToolButtonRight(right, by, "Start capture", plUiButtonStyle::Primary, !bConnected, plUiIcons::kPlay))
+      else if (ToolButtonRight(right, by, "Start capture", plUiButtonStyle::Primary, !bConnected || !whyCapture.empty(), plUiIcons::kPlay))
         s.StartCapture();
+      if (bConnected)
+        ExplainDisabled(LastToolButtonRight(captureRight, right, by), "CaptureWhy", whyCapture);
 
       if (s.capturing)
       {
@@ -773,8 +793,33 @@ namespace ppv
 
       std::uint32_t detail = static_cast<std::uint32_t>(s.detail);
       const plUiRect seg(right - 252.0f, by, 252.0f, 28.0f);
-      if (m_Ui.Segmented(m_Ui.GetId("Detail"), seg, std::span(kDetailNames), detail))
-        s.SetDetail(static_cast<pprf::Detail>(detail));
+      const std::string whyDetail = s.WhyUnsupported(LiveControl::Detail);
+      if (!whyDetail.empty())
+      {
+        // drawn like the segmented control, but faint and inert
+        b.AddRect(seg, T.m_Surface, plUiTheme::Slant(8.0f));
+        b.AddRectOutline(seg, T.m_Line, 1.0f, plUiTheme::Slant(8.0f));
+        const float cellW = seg.width / 4.0f;
+        for (int i = 0; i < 4; ++i)
+        {
+          const plUiRect cell(seg.x + i * cellW, seg.y, cellW, seg.height);
+          if (static_cast<std::uint32_t>(i) == detail)
+            b.AddRectOutline(plUiRect(cell.x + 3.0f, cell.y + 3.0f, cell.width - 6.0f, cell.height - 6.0f), T.m_LineStrong, 1.0f, plUiTheme::Slant(6.0f));
+          Text(cell, kDetailNames[i], 12.5f, T.m_TextFaint, plUiTextHAlign::Center);
+        }
+        ExplainDisabled(seg, "DetailWhy", whyDetail);
+      }
+      else if (m_Ui.Segmented(m_Ui.GetId("Detail"), seg, std::span(kDetailNames), detail))
+      {
+        const std::string whyDeep = s.WhyUnsupported(LiveControl::DeepDetail);
+        if (detail == static_cast<std::uint32_t>(pprf::Detail::Deep) && !whyDeep.empty())
+        {
+          s.SetDetail(pprf::Detail::Full);
+          Toast(whyDeep);
+        }
+        else
+          s.SetDetail(static_cast<pprf::Detail>(detail));
+      }
       right = seg.x - 12.0f;
     }
 

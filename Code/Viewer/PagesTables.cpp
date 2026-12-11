@@ -298,7 +298,7 @@ namespace ppv
 
     if (stats.gpu.empty())
     {
-      EmptyState(rect, "No GPU timing in these frames", "The application did not send GPU passes for the selected frames. GPU timing arrives a few frames late, so the newest frames may still be waiting for it.");
+      EmptyState(rect, "No GPU timing in these frames", "To fill this page, the application needs to time its GPU work with timestamp queries and send it as GPU packets. GPU timing arrives a few frames late, so the newest frames may still be waiting for it.");
       return;
     }
 
@@ -566,9 +566,9 @@ namespace ppv
     if (cache.rows.empty())
     {
       if (m_uiSamplesMode == 0)
-        EmptyState(body, "No samples in these frames", "Samples show where the CPU was, down to single functions, without adding scopes. They arrive at the Deep detail level.");
+        EmptyState(body, "No samples in these frames", "Samples show where the CPU was, down to single functions, without adding scopes. To fill this page, the application needs a sampler that sends call stacks at the Deep detail level.");
       else
-        EmptyState(body, "No per-object timing in these frames", "At the Deep detail level, scopes can say which object they worked on, such as one physics body or one script.");
+        EmptyState(body, "No per-object timing in these frames", "At the Deep detail level, scopes can say which object they worked on, such as one physics body or one script. To fill this page, the application needs to tag its scopes with object ids.");
       return;
     }
 
@@ -842,24 +842,33 @@ namespace ppv
 
     // while connected, the application can be asked to hunt
     float right = rect.x + rect.width - kPad;
+    const std::string whyLeaks = connected ? s.WhyUnsupported(LiveControl::Leaks) : std::string();
     if (connected)
     {
-      if (ToolButtonRight(right, rect.y + 10.0f, "Run 4 cycles", plUiButtonStyle::Primary))
+      const float top = rect.y + 10.0f;
+      const float before = right;
+      if (ToolButtonRight(right, top, "Run 4 cycles", plUiButtonStyle::Primary, !whyLeaks.empty()))
       {
         s.LeakCycle(4);
         Toast("Asked the application to play and stop four times. The report arrives when it is done.");
       }
       m_Ui.SetTooltip("The application repeats play and stop and reports what grew every time.");
-      if (ToolButtonRight(right, rect.y + 10.0f, "Mark"))
+      ExplainDisabled(LastToolButtonRight(before, right, top), "LeakCycleWhy", whyLeaks);
+      const float beforeMark = right;
+      if (ToolButtonRight(right, top, "Mark", plUiButtonStyle::Secondary, !whyLeaks.empty()))
       {
         s.LeakMark("Mark");
         Toast("Marked. What is allocated now is the baseline for the next report.");
       }
+      ExplainDisabled(LastToolButtonRight(beforeMark, right, top), "LeakMarkWhy", whyLeaks);
     }
 
     if (s.cap.GetLeakReports().empty())
     {
-      EmptyState(plUiRect(rect.x, rect.y + 40.0f, rect.width, rect.height - 40.0f), "No leak report", connected ? "Press Run 4 cycles: the application repeats play and stop and reports what kept growing." : "A leak report lists what kept growing while the application repeated the same thing, such as play and stop. Connect to a running application to make one.");
+      const char* body = !connected ? "A leak report lists what kept growing while the application repeated the same thing, such as play and stop. Connect to a running application to make one."
+        : whyLeaks.empty() ? "Press Run 4 cycles: the application repeats play and stop and reports what kept growing."
+        : "To make a leak report, the application needs to track its allocations, honour leak marks and cycles, and send a LeakReport packet.";
+      EmptyState(plUiRect(rect.x, rect.y + 40.0f, rect.width, rect.height - 40.0f), "No leak report", body);
       return;
     }
 
