@@ -13,5 +13,6 @@ public class PlasmaProfilerWorkspace : WorkspaceRules
         TargetNames.Add("CaptureTest");
         TargetNames.Add("PlasmaProfilerViewer");
         TargetNames.Add("GpuSampleD3D12");
+        TargetNames.Add("GpuSampleVulkan");
     }
 }
