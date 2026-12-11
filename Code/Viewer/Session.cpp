@@ -168,8 +168,10 @@ namespace ppv
       return false;
 
     bool changed = false;
+    const std::size_t buffered = m_stream.size();
     if (m_client->Take(m_stream))
     {
+      m_receivedBytes += m_stream.size() - buffered;
       StreamSink sink(cap, capturing);
       const pprf::DecodeResult result = pprf::Decode(m_stream, sink);
       if (capturing)

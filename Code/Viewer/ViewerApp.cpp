@@ -190,8 +190,12 @@ namespace ppv
       if (bStopCapture)
       {
         m_Session->StopCapture();
+        // a frame or two may already be on the way; after that the application should send nothing
+        receive(250);
+        const std::uint64_t settled = m_Session->ReceivedBytes();
         receive(uiWaitMs);
-        plUiLog::Info("Plasma Profiler: stopped, {} frames kept in {} bytes.", static_cast<std::uint64_t>(m_Session->FrameCount()), static_cast<std::uint64_t>(m_Session->KeptBytes()));
+        plUiLog::Info("Plasma Profiler: stopped, {} frames kept in {} bytes; {} bytes arrived in the {} ms after the stop settled.", static_cast<std::uint64_t>(m_Session->FrameCount()),
+          static_cast<std::uint64_t>(m_Session->KeptBytes()), static_cast<std::uint64_t>(m_Session->ReceivedBytes() - settled), uiWaitMs);
       }
     }
 

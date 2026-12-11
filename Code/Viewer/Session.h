@@ -192,6 +192,8 @@ namespace ppv
     /// has sent so far.
     std::string WhyUnsupported(LiveControl control) const;
     std::uint64_t KeptBytes() const { return m_keptBytes; }
+    /// Every byte the application sent, kept or not; after Stop capture it should stay flat.
+    std::uint64_t ReceivedBytes() const { return m_receivedBytes; }
     const std::string& LiveError() const { return m_liveError; }
 
     pprf::Capture cap;
@@ -230,6 +232,7 @@ namespace ppv
     std::unique_ptr<LiveClient> m_client;
     std::vector<std::uint8_t> m_stream; ///< received bytes not decoded yet (a partial packet)
     std::uint64_t m_keptBytes = 0;
+    std::uint64_t m_receivedBytes = 0;
     std::string m_liveError;
     bool m_sawHello = false;
   };
