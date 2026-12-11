@@ -11,6 +11,20 @@
  *   accepts one viewer at a time, sends the outbox and reads control packets.
  */
 
+/* Strict -std=c99 hides POSIX: ask for clock_gettime and CLOCK_MONOTONIC (POSIX 2008), syscall (glibc and musl) and
+ * pthread_threadid_np (Apple). These must come before the first system header. */
+#if !defined(_WIN32)
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#  ifndef _DEFAULT_SOURCE
+#    define _DEFAULT_SOURCE
+#  endif
+#  if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#    define _DARWIN_C_SOURCE
+#  endif
+#endif
+
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #  define _CRT_SECURE_NO_WARNINGS
 #endif
@@ -356,7 +370,7 @@ static struct
   FILE* file;
 
   plp_stats stats;
-} g = {PLP_LOCK_INIT};
+} g = {.lock = PLP_LOCK_INIT};
 
 /* Live server state, guarded by 'net_lock'. */
 static struct
@@ -374,7 +388,7 @@ static struct
   pthread_t thread;
   int has_thread;
 #endif
-} net = {PLP_LOCK_INIT, PLP_INVALID_SOCKET, PLP_INVALID_SOCKET};
+} net = {.lock = PLP_LOCK_INIT, .listener = PLP_INVALID_SOCKET, .client = PLP_INVALID_SOCKET};
 
 /* ---- strings (g.lock held) ---- */
 
