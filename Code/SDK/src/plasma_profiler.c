@@ -443,8 +443,7 @@ typedef struct plp_sent_frame
   uint64_t end_us;
   uint16_t flags;      /* as sent to the file */
   uint16_t live_flags; /* as sent to the viewer */
-  uint64_t gpu_begin_us;
-  uint64_t gpu_end_us; /* 0 until a timed pass arrives */
+  uint64_t gpu_us;     /* GPU time so far: how long at least one queue was busy with the frame's passes */
 } plp_sent_frame;
 
 static struct
@@ -1160,6 +1159,67 @@ static int plp_compare_gpu_records(const void* a, const void* b)
   return 0;
 }
 
+typedef struct plp_interval
+{
+  uint64_t begin;
+  uint64_t end;
+} plp_interval;
+
+static int plp_compare_intervals(const void* a, const void* b)
+{
+  const plp_interval* ia = (const plp_interval*)a;
+  const plp_interval* ib = (const plp_interval*)b;
+  return ia->begin < ib->begin ? -1 : ia->begin > ib->begin ? 1 : 0;
+}
+
+/* How long at least one of the passes ran: overlapping passes (async compute next to graphics) count once, and the
+   gaps in which every queue waited count not at all. */
+static uint64_t plp_busy_us(const plp_gpu_record* records, size_t count)
+{
+  static plp_interval* intervals;
+  static size_t capacity;
+  uint64_t busy = 0;
+  uint64_t begin = 0;
+  uint64_t end = 0;
+  size_t n = 0;
+  size_t i;
+
+  if (capacity < count)
+  {
+    plp_interval* grown = (plp_interval*)realloc(intervals, count * sizeof(plp_interval));
+    if (!grown)
+      return 0;
+    intervals = grown;
+    capacity = count;
+  }
+
+  for (i = 0; i < count; ++i)
+  {
+    if ((records[i].flags & (PLP_GPU_PASS_NO_TIMING | PLP_GPU_PASS_VIEW)) || records[i].end_us <= records[i].begin_us)
+      continue;
+    intervals[n].begin = records[i].begin_us;
+    intervals[n].end = records[i].end_us;
+    ++n;
+  }
+  if (n == 0)
+    return 0;
+
+  qsort(intervals, n, sizeof(plp_interval), plp_compare_intervals);
+  begin = intervals[0].begin;
+  end = intervals[0].end;
+  for (i = 1; i < n; ++i)
+  {
+    if (intervals[i].begin > end)
+    {
+      busy += end - begin;
+      begin = intervals[i].begin;
+    }
+    if (intervals[i].end > end)
+      end = intervals[i].end;
+  }
+  return busy + (end - begin);
+}
+
 /* Sends the GPU passes of every frame sent so far, and those frames again with their GPU time. */
 static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter* filter)
 {
@@ -1238,14 +1298,6 @@ static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter
           plp_var(outputs[o], r->barriers);
           plp_u8(outputs[o], r->flags);
         }
-
-        if ((r->flags & PLP_GPU_PASS_NO_TIMING) == 0)
-        {
-          if (f->gpu_end_us == 0 || begin < f->gpu_begin_us)
-            f->gpu_begin_us = begin;
-          if (r->end_us > f->gpu_end_us)
-            f->gpu_end_us = r->end_us;
-        }
       }
 
       plp_end_packet(b, p);
@@ -1254,15 +1306,13 @@ static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter
       g.stats.gpu_passes_sent += n;
     }
 
-    /* the frame again, with its GPU time: from the first pass that began to the last one that ended */
+    /* the frame again, with its GPU time; passes of one frame that arrive in several batches add up */
+    f->gpu_us += plp_busy_us(&g.gpu_records[first], n);
     f->flags = (uint16_t)(f->flags & ~PPRF_FRAME_GPU_PENDING);
     f->live_flags = (uint16_t)(f->live_flags & ~PPRF_FRAME_GPU_PENDING);
-    {
-      const uint64_t gpu_us = f->gpu_end_us > f->gpu_begin_us ? f->gpu_end_us - f->gpu_begin_us : 0;
-      plp_write_frame_packet(b, f->index, f->begin_us, f->end_us, gpu_us, f->flags);
-      if (live)
-        plp_write_frame_packet(live, f->index, f->begin_us, f->end_us, gpu_us, f->live_flags);
-    }
+    plp_write_frame_packet(b, f->index, f->begin_us, f->end_us, f->gpu_us, f->flags);
+    if (live)
+      plp_write_frame_packet(live, f->index, f->begin_us, f->end_us, f->gpu_us, f->live_flags);
   }
 
   for (i = ready; i < g.gpu_record_count; ++i)
@@ -1347,8 +1397,7 @@ static void plp_encode_frame(plp_buffer* b, const plp_frame_info* frame, plp_buf
     f->end_us = frame->end_us;
     f->flags = frame_flags;
     f->live_flags = live_flags;
-    f->gpu_begin_us = 0;
-    f->gpu_end_us = 0;
+    f->gpu_us = 0;
     if (frame->index > g.last_sent_frame)
       g.last_sent_frame = frame->index;
   }

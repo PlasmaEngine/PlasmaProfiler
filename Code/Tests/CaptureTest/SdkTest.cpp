@@ -791,7 +791,7 @@ TEST(SdkGpuPassesFromOwnTimer)
     CHECK_EQ(simulate->durationUs, 700u);
     CHECK_EQ(simulate->dispatches, 8u);
 
-    // the GPU frame spans the first pass's begin to the last pass's end, async compute overlapping
+    // GPU time is how long at least one queue was busy: 100 to 1400 us, the compute pass overlapping the graphics ones
     CHECK_EQ(f->frame.gpuUs, 1300u);
     CHECK((f->frame.flags & FrameFlags::GpuPending) == 0);
   }
