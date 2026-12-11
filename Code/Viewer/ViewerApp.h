@@ -120,6 +120,10 @@ namespace ppv
     bool ToolButtonRight(float& ref_right, float y, std::string_view label, plUiButtonStyle style = plUiButtonStyle::Secondary, bool bDisabled = false, const char* szIcon = nullptr);
     void Panel(const plUiRect& rect);
     void EmptyState(const plUiRect& rect, std::string_view title, std::string_view body);
+    /// Shows 'why' as the tooltip of a control drawn disabled at 'rect' (disabled widgets take no hover of their own).
+    void ExplainDisabled(const plUiRect& rect, std::string_view key, std::string_view why);
+    /// The rectangle of the button ToolButtonRight just drew, given 'right' from before and after the call.
+    static plUiRect LastToolButtonRight(float rightBefore, float rightAfter, float y);
     /// A small card that follows the mouse, for hover read-outs with more than one line.
     void HoverCard(std::string_view title, std::string_view line1, std::string_view line2 = {});
     /// A grey for a scope name: the same name always gets the same shade.

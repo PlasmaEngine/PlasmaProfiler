@@ -419,7 +419,7 @@ namespace ppv
     b.PopClip();
 
     if (lanes.empty())
-      EmptyState(area, "No scopes in these frames", "The application sent frame times only. Raise the detail level to Frame or Full to see scopes.");
+      EmptyState(area, "No scopes in these frames", "These frames have frame times only. Raise the detail level to Frame or Full, or add scopes to the application with PLP_SCOPE or PLP_SCOPE_BEGIN.");
 
     // --- input ---
     const plUiRect canvas(area.x, ruler.y, area.width, area.height + kRulerHeight);

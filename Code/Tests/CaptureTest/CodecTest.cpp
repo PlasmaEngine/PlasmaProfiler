@@ -3,6 +3,8 @@
 #include <pprf/Capture.h>
 #include <pprf/Codec.h>
 
+#include <algorithm>
+
 using namespace pprf;
 
 namespace
@@ -178,6 +180,27 @@ TEST(GoldenVectorsEncode)
   counters.values.push_back({3, 1.5});
   w.Write(counters);
   CHECK(bytes == GoldenCounters);
+}
+
+// Hello's producer is an optional trailing string: without it the packet is the golden vector, with it the string
+// follows the detail byte and reads back.
+TEST(HelloProducerIsOptional)
+{
+  Capture without;
+  CHECK(without.Feed(GoldenHello).Ok());
+  CHECK(without.GetHello().producer.empty());
+
+  Hello hello = MakeGoldenHello();
+  hello.producer = "PlasmaProfilerSdk 0.2.0";
+  std::vector<std::uint8_t> bytes;
+  Writer(bytes).Write(hello);
+  CHECK_EQ(bytes.size(), GoldenHello.size() + 1 + hello.producer.size());
+  CHECK(std::equal(GoldenHello.begin() + 8, GoldenHello.end(), bytes.begin() + 8)); // same fields, longer payload
+
+  Capture with;
+  CHECK(with.Feed(bytes).Ok());
+  CHECK_EQ(with.GetHello().producer, "PlasmaProfilerSdk 0.2.0");
+  CHECK(with.GetHello().detail == Detail::Frame);
 }
 
 TEST(GoldenVectorsDecode)

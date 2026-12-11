@@ -9,7 +9,23 @@
  *   with the frame in which they end, flagged Straddle and clipped to that frame's begin.
  * - Encoded packets are appended to the capture file and to the outbox of the connected viewer. A server thread
  *   accepts one viewer at a time, sends the outbox and reads control packets.
+ * - The viewer's subscription (stopped or not, detail level, thread mask) only changes what it is sent. When it asks
+ *   for less than everything, a frame is encoded twice: in full for the file, filtered for the viewer.
  */
+
+/* Strict -std=c99 hides POSIX: ask for clock_gettime and CLOCK_MONOTONIC (POSIX 2008), syscall (glibc and musl) and
+ * pthread_threadid_np (Apple). These must come before the first system header. */
+#if !defined(_WIN32)
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#  ifndef _DEFAULT_SOURCE
+#    define _DEFAULT_SOURCE
+#  endif
+#  if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#    define _DARWIN_C_SOURCE
+#  endif
+#endif
 
 #if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
 #  define _CRT_SECURE_NO_WARNINGS
@@ -77,13 +93,21 @@ enum
   PPRF_SCOPES = 6,
   PPRF_COUNTERS = 8,
   PPRF_MARKER = 10,
+  PPRF_SUBSCRIBE = 64,
+  PPRF_UNSUBSCRIBE = 65,
   PPRF_SET_THRESHOLD = 66,
   PPRF_BOOKMARK = 68,
+
+  PPRF_DETAIL_SUMMARY = 0,
+  PPRF_DETAIL_FRAME = 1,
+  PPRF_DETAIL_FULL = 2,
+  PPRF_THREAD_MASK_ALL = 0xFF,
 
   PPRF_FRAME_STRADDLE = 1,
   PPRF_SCOPE_STRADDLE = 1,
 
-  PLP_MAX_DEPTH = 255
+  PLP_MAX_DEPTH = 255,
+  PLP_PORT_ATTEMPTS = 10
 };
 
 #define PPRF_FILE_MAGIC 0x46525050u
@@ -350,13 +374,14 @@ static struct
   plp_frame_info pending; /* closed frame waiting one frame before it is encoded */
   int has_pending;
 
-  plp_buffer encoded; /* scratch for one plp_frame() call */
+  plp_buffer encoded;      /* scratch for one plp_frame() call */
+  plp_buffer live_encoded; /* the same frame filtered for the viewer, when it asked for less than everything */
   float discard_threshold_ms;
 
   FILE* file;
 
   plp_stats stats;
-} g = {PLP_LOCK_INIT};
+} g = {.lock = PLP_LOCK_INIT};
 
 /* Live server state, guarded by 'net_lock'. */
 static struct
@@ -368,13 +393,21 @@ static struct
   int connected;
   int needs_handshake;
   plp_buffer outbox;
+  uint16_t port;      /* bound port, 0 without a server */
+  uint64_t bytes_sent;
+
+  /* the viewer's subscription; reset on every connect */
+  int subscribed;     /* 0 after Unsubscribe: nothing is queued */
+  int needs_resync;   /* metadata was held back while unsubscribed; resend a Threads and Strings snapshot */
+  uint8_t detail;     /* PPRF_DETAIL_* */
+  uint8_t thread_mask;
 #if defined(_WIN32)
   HANDLE thread;
 #else
   pthread_t thread;
   int has_thread;
 #endif
-} net = {PLP_LOCK_INIT, PLP_INVALID_SOCKET, PLP_INVALID_SOCKET};
+} net = {.lock = PLP_LOCK_INIT, .listener = PLP_INVALID_SOCKET, .client = PLP_INVALID_SOCKET};
 
 /* ---- strings (g.lock held) ---- */
 
@@ -490,7 +523,7 @@ static plp_thread* plp_get_thread(void)
 
 /* ---- encoding (g.lock held) ---- */
 
-static void plp_encode_hello(plp_buffer* b, uint64_t first_frame)
+static void plp_encode_hello(plp_buffer* b, uint64_t first_frame, uint8_t detail)
 {
   const size_t p = plp_begin_packet(b, PPRF_HELLO, 0);
   plp_var(b, plp_process_id());
@@ -501,7 +534,8 @@ static void plp_encode_hello(plp_buffer* b, uint64_t first_frame)
   plp_f32(b, g.discard_threshold_ms);
   plp_var(b, first_frame);
   plp_u8(b, 0); /* GPU count */
-  plp_u8(b, 1); /* Detail::Frame */
+  plp_u8(b, detail);
+  plp_str(b, "PlasmaProfilerSdk " PLP_SDK_VERSION_STRING); /* producer: optional trailing field, older readers skip it */
   plp_end_packet(b, p);
 }
 
@@ -595,24 +629,109 @@ static size_t plp_take_records(plp_thread* t, uint64_t end_us, plp_record** out,
   return taken;
 }
 
-static void plp_encode_frame(plp_buffer* b, const plp_frame_info* frame)
+/* What a viewer is sent of each frame. */
+typedef struct plp_live_filter
 {
-  static plp_record* records;
-  static size_t record_capacity;
+  uint32_t max_depth;  /* scopes at this depth and deeper are left out; 0 sends none */
+  uint8_t thread_mask; /* ThreadMask bits */
+} plp_live_filter;
 
-  plp_thread* t;
-  size_t p;
-  uint16_t frame_flags = 0;
-  const size_t frame_packet = b->size;
+static uint8_t plp_thread_mask_bit(uint8_t kind)
+{
+  return kind <= PLP_THREAD_OTHER ? (uint8_t)(1u << kind) : (uint8_t)8u;
+}
 
-  /* the Frame packet goes first; its Straddle flag is patched once the scopes are known */
-  p = plp_begin_packet(b, PPRF_FRAME, 0);
+static size_t plp_begin_frame_packet(plp_buffer* b, const plp_frame_info* frame)
+{
+  const size_t start = b->size;
+  const size_t p = plp_begin_packet(b, PPRF_FRAME, 0);
   plp_var(b, frame->index);
   plp_var(b, frame->begin_us);
   plp_var(b, frame->end_us - frame->begin_us);
   plp_var(b, 0); /* GPU us */
   plp_var(b, 0); /* wait us */
   plp_end_packet(b, p);
+  return start;
+}
+
+/* Encodes the records of one thread that pass 'max_depth'. Returns how many were encoded. */
+static size_t plp_encode_scopes(plp_buffer* b, const plp_frame_info* frame, const plp_thread* t, const plp_record* records, size_t count, uint32_t max_depth, uint16_t* frame_flags)
+{
+  size_t p;
+  size_t sent = 0;
+  size_t i;
+
+  for (i = 0; i < count; ++i)
+    sent += records[i].depth < max_depth;
+  if (sent == 0)
+    return 0;
+
+  p = plp_begin_packet(b, PPRF_SCOPES, 0);
+  plp_var(b, frame->index);
+  plp_var(b, t->thread_id);
+  plp_var(b, sent);
+  for (i = 0; i < count; ++i)
+  {
+    const plp_record* r = &records[i];
+    const int straddle = r->begin_us < frame->begin_us;
+    const uint64_t begin = straddle ? frame->begin_us : r->begin_us;
+
+    if (r->depth >= max_depth)
+      continue;
+
+    plp_var(b, r->name_id);
+    plp_var(b, plp_clamp32(begin - frame->begin_us));
+    plp_var(b, plp_clamp32(r->end_us > begin ? r->end_us - begin : 0));
+    plp_u8(b, r->depth);
+    plp_u8(b, straddle ? PPRF_SCOPE_STRADDLE : 0);
+
+    if (straddle)
+      *frame_flags |= PPRF_FRAME_STRADDLE;
+  }
+  plp_end_packet(b, p);
+  return sent;
+}
+
+static void plp_patch_frame_flags(plp_buffer* b, size_t frame_packet, uint16_t frame_flags)
+{
+  if (frame_flags && b->size >= frame_packet + PPRF_HEADER_SIZE)
+  {
+    b->data[frame_packet + 2] = (uint8_t)frame_flags;
+    b->data[frame_packet + 3] = (uint8_t)(frame_flags >> 8);
+  }
+}
+
+static void plp_encode_counters(plp_buffer* b, const plp_frame_info* frame)
+{
+  size_t p;
+  size_t i;
+
+  if (frame->counter_count == 0)
+    return;
+
+  p = plp_begin_packet(b, PPRF_COUNTERS, 0);
+  plp_var(b, frame->index);
+  plp_var(b, frame->counter_count);
+  for (i = 0; i < frame->counter_count; ++i)
+  {
+    plp_var(b, frame->counters[i].name_id);
+    plp_f64(b, frame->counters[i].value);
+  }
+  plp_end_packet(b, p);
+}
+
+/* Encodes 'frame' in full into 'b' and, when 'live' is given, filtered by 'filter' into 'live'. */
+static void plp_encode_frame(plp_buffer* b, const plp_frame_info* frame, plp_buffer* live, const plp_live_filter* filter)
+{
+  static plp_record* records;
+  static size_t record_capacity;
+
+  plp_thread* t;
+  uint16_t frame_flags = 0;
+  uint16_t live_flags = 0;
+  /* the Frame packet goes first; its Straddle flag is patched once the scopes are known */
+  const size_t frame_packet = plp_begin_frame_packet(b, frame);
+  const size_t live_packet = live ? plp_begin_frame_packet(live, frame) : 0;
 
   for (t = g.threads; t; t = t->next)
   {
@@ -632,48 +751,18 @@ static void plp_encode_frame(plp_buffer* b, const plp_frame_info* frame)
 
     qsort(records, count, sizeof(plp_record), plp_compare_records);
 
-    p = plp_begin_packet(b, PPRF_SCOPES, 0);
-    plp_var(b, frame->index);
-    plp_var(b, t->thread_id);
-    plp_var(b, count);
-    for (i = 0; i < count; ++i)
-    {
-      const plp_record* r = &records[i];
-      const int straddle = r->begin_us < frame->begin_us;
-      const uint64_t begin = straddle ? frame->begin_us : r->begin_us;
-
-      plp_var(b, r->name_id);
-      plp_var(b, plp_clamp32(begin - frame->begin_us));
-      plp_var(b, plp_clamp32(r->end_us > begin ? r->end_us - begin : 0));
-      plp_u8(b, r->depth);
-      plp_u8(b, straddle ? PPRF_SCOPE_STRADDLE : 0);
-
-      if (straddle)
-        frame_flags |= PPRF_FRAME_STRADDLE;
-    }
-    plp_end_packet(b, p);
-
-    g.stats.scopes_sent += count;
+    g.stats.scopes_sent += plp_encode_scopes(b, frame, t, records, count, PLP_MAX_DEPTH, &frame_flags);
+    if (live && (filter->thread_mask & plp_thread_mask_bit(t->kind)))
+      plp_encode_scopes(live, frame, t, records, count, filter->max_depth, &live_flags);
   }
 
-  if (frame_flags && b->size >= frame_packet + PPRF_HEADER_SIZE)
-  {
-    b->data[frame_packet + 2] = (uint8_t)frame_flags;
-    b->data[frame_packet + 3] = (uint8_t)(frame_flags >> 8);
-  }
+  plp_patch_frame_flags(b, frame_packet, frame_flags);
+  plp_encode_counters(b, frame);
 
-  if (frame->counter_count > 0)
+  if (live)
   {
-    size_t i;
-    p = plp_begin_packet(b, PPRF_COUNTERS, 0);
-    plp_var(b, frame->index);
-    plp_var(b, frame->counter_count);
-    for (i = 0; i < frame->counter_count; ++i)
-    {
-      plp_var(b, frame->counters[i].name_id);
-      plp_f64(b, frame->counters[i].value);
-    }
-    plp_end_packet(b, p);
+    plp_patch_frame_flags(live, live_packet, live_flags);
+    plp_encode_counters(live, frame);
   }
 
   ++g.stats.frames_sent;
@@ -690,21 +779,26 @@ static void plp_write_file(const uint8_t* bytes, size_t count)
     g.stats.bytes_written += count;
 }
 
-/* Queues encoded bytes for the connected viewer. The first queue after a connect starts with the handshake. */
+/* Queues encoded bytes for the connected viewer, unless it unsubscribed. The first queue after a connect starts with
+   the handshake, the first one after a resubscribe with the metadata held back meanwhile. */
 static void plp_queue_live(const uint8_t* bytes, size_t count, int is_frame)
 {
   plp_lock_acquire(&net.lock);
 
-  if (net.connected)
+  if (net.connected && net.subscribed)
   {
-    if (net.needs_handshake)
+    if (net.needs_handshake || net.needs_resync)
     {
       plp_buffer handshake = {0};
 
+      if (net.needs_handshake)
+      {
+        net.outbox.size = 0;
+        plp_encode_hello(&handshake, g.has_pending ? g.pending.index : g.frame_index, net.detail);
+      }
       net.needs_handshake = 0;
-      net.outbox.size = 0;
+      net.needs_resync = 0;
 
-      plp_encode_hello(&handshake, g.has_pending ? g.pending.index : g.frame_index);
       plp_encode_threads(&handshake);
       plp_encode_strings(&handshake, 1, g.strings_sent);
       plp_bytes(&net.outbox, handshake.data, handshake.size);
@@ -724,9 +818,24 @@ static void plp_queue_live(const uint8_t* bytes, size_t count, int is_frame)
 static void plp_flush_locked(const plp_frame_info* frame, uint8_t marker_category, uint32_t marker_text, uint64_t marker_time)
 {
   plp_buffer* b = &g.encoded;
+  plp_buffer* live = NULL;
+  plp_live_filter filter;
   size_t metadata_size;
+  int connected;
 
   b->size = 0;
+
+  /* what the viewer asked for; read once, a change arriving meanwhile applies from the next frame */
+  plp_lock_acquire(&net.lock);
+  connected = net.connected;
+  filter.max_depth = net.detail == PPRF_DETAIL_SUMMARY ? 0 : net.detail == PPRF_DETAIL_FRAME ? PLP_FRAME_DETAIL_DEPTH : PLP_MAX_DEPTH;
+  filter.thread_mask = net.thread_mask;
+  if (connected && net.subscribed && (filter.max_depth < PLP_MAX_DEPTH || filter.thread_mask != PPRF_THREAD_MASK_ALL))
+  {
+    live = &g.live_encoded;
+    live->size = 0;
+  }
+  plp_lock_release(&net.lock);
 
   if (g.threads_dirty)
   {
@@ -745,7 +854,7 @@ static void plp_flush_locked(const plp_frame_info* frame, uint8_t marker_categor
 
   if (frame)
   {
-    plp_encode_frame(b, frame);
+    plp_encode_frame(b, frame, live, &filter);
   }
   else if (marker_text != 0)
   {
@@ -759,9 +868,15 @@ static void plp_flush_locked(const plp_frame_info* frame, uint8_t marker_categor
 
   plp_write_file(b->data, b->size);
 
-  /* metadata is never dropped for a slow viewer, frames may be */
+  if (!connected)
+    return;
+
+  /* metadata is never dropped for a slow viewer (a stopped one gets it again on resubscribe), frames may be */
   plp_queue_live(b->data, metadata_size, 0);
-  plp_queue_live(b->data + metadata_size, b->size - metadata_size, frame != NULL);
+  if (live && frame)
+    plp_queue_live(live->data, live->size, 1);
+  else
+    plp_queue_live(b->data + metadata_size, b->size - metadata_size, frame != NULL);
 }
 
 /* ---- live server ---- */
@@ -781,7 +896,23 @@ static void plp_handle_control(const uint8_t* data, size_t size, size_t* consume
 
     if (h[1] == PPRF_VERSION)
     {
-      if (h[0] == PPRF_SET_THRESHOLD && payload >= 4)
+      if (h[0] == PPRF_SUBSCRIBE && payload >= 2)
+      {
+        /* detail and thread mask; maxKBPerFrame and the counter filter are not supported and ignored */
+        plp_lock_acquire(&net.lock);
+        net.subscribed = 1;
+        net.detail = body[0];
+        net.thread_mask = body[1];
+        plp_lock_release(&net.lock);
+      }
+      else if (h[0] == PPRF_UNSUBSCRIBE)
+      {
+        plp_lock_acquire(&net.lock);
+        net.subscribed = 0;
+        net.needs_resync = 1;
+        plp_lock_release(&net.lock);
+      }
+      else if (h[0] == PPRF_SET_THRESHOLD && payload >= 4)
       {
         float ms;
         uint32_t u = (uint32_t)body[0] | ((uint32_t)body[1] << 8) | ((uint32_t)body[2] << 16) | ((uint32_t)body[3] << 24);
@@ -905,6 +1036,10 @@ static void* plp_server_main(void* unused)
           net.client = accepted;
           net.connected = 1;
           net.needs_handshake = 1;
+          net.subscribed = 1;
+          net.needs_resync = 0;
+          net.detail = PPRF_DETAIL_FULL;
+          net.thread_mask = PPRF_THREAD_MASK_ALL;
           plp_lock_release(&net.lock);
 
           control_size = 0;
@@ -923,10 +1058,17 @@ static void* plp_server_main(void* unused)
     }
     plp_lock_release(&net.lock);
 
-    if (sending.size > 0 && !plp_send_all(client, sending.data, sending.size))
+    if (sending.size > 0)
     {
-      plp_disconnect();
-      continue;
+      if (!plp_send_all(client, sending.data, sending.size))
+      {
+        plp_disconnect();
+        continue;
+      }
+
+      plp_lock_acquire(&net.lock);
+      net.bytes_sent += sending.size;
+      plp_lock_release(&net.lock);
     }
     sending.size = 0;
 
@@ -960,10 +1102,12 @@ static void* plp_server_main(void* unused)
 #endif
 }
 
+/* Opens a listening socket on the first free port of 'port' to 'port' + 9 and starts the server thread. */
 static int plp_start_server(uint16_t port)
 {
   struct sockaddr_in address;
   int on = 1;
+  int attempt;
 
 #if defined(_WIN32)
   WSADATA wsa;
@@ -971,29 +1115,47 @@ static int plp_start_server(uint16_t port)
     return 0;
 #endif
 
-  net.listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (net.listener == PLP_INVALID_SOCKET)
-    return 0;
+  for (attempt = 0; attempt < PLP_PORT_ATTEMPTS && (uint32_t)port + (uint32_t)attempt <= 0xFFFFu; ++attempt)
+  {
+    const uint16_t candidate = (uint16_t)(port + attempt);
 
+    net.listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (net.listener == PLP_INVALID_SOCKET)
+      break;
+
+    /* SO_REUSEADDR lets a restarted app bind past TIME_WAIT; on Windows it would let two apps share a port, so it is
+       left off there (an exclusive bind is the default) */
 #if !defined(_WIN32)
-  setsockopt(net.listener, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
+    setsockopt(net.listener, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
 #else
-  (void)on;
+    (void)on;
 #endif
 
-  memset(&address, 0, sizeof(address));
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_ANY);
-  address.sin_port = htons(port);
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(candidate);
 
-  if (bind(net.listener, (struct sockaddr*)&address, sizeof(address)) != 0 || listen(net.listener, 1) != 0)
-  {
+    if (bind(net.listener, (struct sockaddr*)&address, sizeof(address)) == 0 && listen(net.listener, 1) == 0)
+    {
+      net.port = candidate;
+      break;
+    }
+
     plp_close_socket(net.listener);
     net.listener = PLP_INVALID_SOCKET;
+  }
+
+  if (net.listener == PLP_INVALID_SOCKET)
+  {
+#if defined(_WIN32)
+    WSACleanup();
+#endif
     return 0;
   }
 
   net.stop = 0;
+  net.bytes_sent = 0;
 
 #if defined(_WIN32)
   net.thread = CreateThread(NULL, 0, plp_server_main, NULL, 0, NULL);
@@ -1031,6 +1193,7 @@ static void plp_stop_server(void)
   plp_disconnect();
   plp_close_socket(net.listener);
   net.listener = PLP_INVALID_SOCKET;
+  net.port = 0;
 
   free(net.outbox.data);
   net.outbox.data = NULL;
@@ -1125,7 +1288,7 @@ int plp_init(const plp_config* config)
     header[5] = header[6] = header[7] = 0;
     plp_write_file(header, sizeof(header));
 
-    plp_encode_hello(&hello, g.frame_index);
+    plp_encode_hello(&hello, g.frame_index, PPRF_DETAIL_FULL); /* the file always gets everything */
     plp_write_file(hello.data, hello.size);
     free(hello.data);
   }
@@ -1153,6 +1316,8 @@ int plp_init(const plp_config* config)
 
 void plp_shutdown(void)
 {
+  /* the last frame ends now: joining the server thread below takes tens of milliseconds and is not frame time */
+  const uint64_t end_us = plp_now_us();
   plp_frame_info last;
 
   plp_stop_server();
@@ -1175,7 +1340,7 @@ void plp_shutdown(void)
 
   last.index = g.frame_index;
   last.begin_us = g.frame_begin_us;
-  last.end_us = plp_now_us();
+  last.end_us = end_us > last.begin_us ? end_us : last.begin_us;
   last.counters = g.counters;
   last.counter_count = g.counter_count;
   plp_flush_locked(&last, 0, 0, 0);
@@ -1391,6 +1556,11 @@ void plp_get_stats(plp_stats* out_stats)
   out_stats->scopes_overflow = 0;
   for (t = g.threads; t; t = t->next)
     out_stats->scopes_overflow += t->overflow;
+
+  plp_lock_acquire(&net.lock);
+  out_stats->bytes_sent = net.bytes_sent;
+  out_stats->listen_port = net.port;
+  plp_lock_release(&net.lock);
 
   plp_lock_release(&g.lock);
 }

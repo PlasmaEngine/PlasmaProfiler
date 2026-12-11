@@ -112,6 +112,15 @@ namespace ppv
     std::uint32_t stallStackId = 0;
   };
 
+  /// Live controls that need the application's cooperation.
+  enum class LiveControl
+  {
+    Capture,    ///< Stop and Start capture (Unsubscribe and Subscribe)
+    Detail,     ///< the detail level (Subscribe)
+    DeepDetail, ///< the Deep detail level in particular
+    Leaks,      ///< leak marks and play/stop cycles
+  };
+
   enum class LiveState
   {
     None,       ///< a file or the demo
@@ -178,7 +187,13 @@ namespace ppv
     /// Leak hunting: remember what is allocated now, or let the application run play/stop cycles and report what grew.
     void LeakMark(const std::string& label);
     void LeakCycle(std::uint8_t cycles);
+    /// Why the connected application cannot honour 'control', or empty when it can or nothing says it cannot. Until
+    /// Hello carries a capabilities mask, this is inferred from the producer Hello names and from what the application
+    /// has sent so far.
+    std::string WhyUnsupported(LiveControl control) const;
     std::uint64_t KeptBytes() const { return m_keptBytes; }
+    /// Every byte the application sent, kept or not; after Stop capture it should stay flat.
+    std::uint64_t ReceivedBytes() const { return m_receivedBytes; }
     const std::string& LiveError() const { return m_liveError; }
 
     pprf::Capture cap;
@@ -217,6 +232,7 @@ namespace ppv
     std::unique_ptr<LiveClient> m_client;
     std::vector<std::uint8_t> m_stream; ///< received bytes not decoded yet (a partial packet)
     std::uint64_t m_keptBytes = 0;
+    std::uint64_t m_receivedBytes = 0;
     std::string m_liveError;
     bool m_sawHello = false;
   };

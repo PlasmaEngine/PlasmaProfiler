@@ -107,6 +107,10 @@ namespace pprf
     std::uint64_t firstFrameIndex = 0;
     std::uint8_t gpuCount = 1;
     Detail detail = Detail::Frame;
+    /// Optional trailing field: what produced the stream and its version, e.g. "PlasmaProfilerSdk 0.2.0". Empty when
+    /// the producer did not send it; older readers skip it. Until Hello carries a capabilities mask, the viewer uses it
+    /// to tell which live controls the producer honours.
+    std::string producer;
   };
 
   struct StringEntry

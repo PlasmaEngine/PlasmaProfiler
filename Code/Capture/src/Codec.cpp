@@ -110,6 +110,8 @@ namespace pprf
     Var(p.firstFrameIndex);
     U8(p.gpuCount);
     U8(static_cast<std::uint8_t>(p.detail));
+    if (!p.producer.empty())
+      String(p.producer);
     EndPacket();
   }
 
@@ -603,6 +605,8 @@ namespace pprf
           p.firstFrameIndex = r.Var();
           p.gpuCount = r.U8();
           p.detail = static_cast<Detail>(r.U8());
+          if (!r.error && r.Remaining() > 0)
+            r.ReadString(p.producer);
           if (r.error)
             return false;
           sink.OnHello(p);

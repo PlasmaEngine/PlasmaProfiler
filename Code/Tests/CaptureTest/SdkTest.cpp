@@ -4,6 +4,7 @@
 #include <pprf/Analysis.h>
 #include <pprf/Capture.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <thread>
@@ -229,6 +230,46 @@ TEST(SdkStraddlingScopes)
   std::filesystem::remove(path);
 }
 
+// The last frame ends when plp_shutdown is called. Stopping the live server (a thread join) used to be counted in it,
+// which made the last frame of every capture look like a hitch.
+TEST(SdkLastFrameEndsAtShutdown)
+{
+  const std::filesystem::path path = TempCapture("plasma_profiler_last_frame_test.plprof");
+  std::filesystem::remove(path);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 18096; // the server must run: its shutdown is what used to stretch the frame
+  const std::string pathString = path.string();
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  for (int i = 0; i < 10; ++i)
+    ProfileFrame(i);
+  plp_shutdown();
+
+  const std::optional<Capture> capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (!capture || capture->GetFrames().empty())
+    return;
+
+  // the last frame holds the "Frame" scope of the last ProfileFrame and almost nothing else
+  const FrameRecord& last = capture->GetFrames().back();
+  std::uint64_t topLevelUs = 0;
+  for (const ScopesPacket& p : last.threadScopes)
+  {
+    for (const Scope& s : p.scopes)
+      topLevelUs += s.depth == 0 ? s.durationUs : 0;
+  }
+
+  CHECK(topLevelUs > 0);
+  CHECK(last.frame.cpuUs >= topLevelUs);
+  CHECK(last.frame.cpuUs - topLevelUs < 1000);
+  std::printf("  last frame %u us, its top-level scopes %llu us\n", last.frame.cpuUs, static_cast<unsigned long long>(topLevelUs));
+
+  std::filesystem::remove(path);
+}
+
 TEST(SdkStreamsLiveOverTcp)
 {
   const std::uint16_t port = 18086;
@@ -319,4 +360,316 @@ TEST(SdkStreamsLiveOverTcp)
   for (const Marker& m : capture.GetMarkers())
     bookmark |= capture.GetString(m.textId) == "From viewer";
   CHECK(bookmark);
+}
+
+namespace
+{
+#if defined(_WIN32)
+  using Socket = SOCKET;
+  const Socket InvalidSocket = INVALID_SOCKET;
+  void CloseSocket(Socket s) { closesocket(s); }
+#else
+  using Socket = int;
+  const Socket InvalidSocket = -1;
+  void CloseSocket(Socket s) { close(s); }
+#endif
+
+  /// Connects to the SDK on 127.0.0.1:port and waits until it accepted. recv gives up after 'timeoutMs'.
+  Socket ConnectToSdk(std::uint16_t port, int timeoutMs)
+  {
+    Socket s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == InvalidSocket)
+      return s;
+
+#if defined(_WIN32)
+    const DWORD timeout = static_cast<DWORD>(timeoutMs);
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+#else
+    timeval timeout = {timeoutMs / 1000, (timeoutMs % 1000) * 1000};
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+#endif
+
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
+    if (connect(s, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+    {
+      CloseSocket(s);
+      return InvalidSocket;
+    }
+
+    for (int i = 0; i < 200 && !plp_is_connected(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return s;
+  }
+
+  void SendControl(Socket s, const std::vector<std::uint8_t>& packets)
+  {
+    send(s, reinterpret_cast<const char*>(packets.data()), static_cast<int>(packets.size()), 0);
+    // the server thread polls the connection every few milliseconds
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+
+  /// Waits until the server thread has sent everything queued so far, and returns plp_stats.bytes_sent.
+  std::uint64_t SettledBytesSent()
+  {
+    plp_stats stats;
+    plp_get_stats(&stats);
+    std::uint64_t last = stats.bytes_sent;
+    for (int i = 0; i < 40; ++i)
+    {
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      plp_get_stats(&stats);
+      if (stats.bytes_sent == last && i >= 3)
+        break;
+      last = stats.bytes_sent;
+    }
+    return stats.bytes_sent;
+  }
+} // namespace
+
+// Stop capture in the viewer sends Unsubscribe: the application must stop sending frames until Subscribe, and a
+// Subscribe at Summary detail sends frames without scopes. The capture file is not affected.
+TEST(SdkHonoursSubscribeOverTcp)
+{
+  const std::uint16_t port = 18110;
+  const std::filesystem::path path = TempCapture("plasma_profiler_subscribe_test.plprof");
+  std::filesystem::remove(path);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.app_name = "SubscribeTest";
+  config.listen_port = port;
+  const std::string pathString = path.string();
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+#if defined(_WIN32)
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+
+  const Socket s = ConnectToSdk(port, 300);
+  CHECK(s != InvalidSocket);
+  CHECK(plp_is_connected());
+
+  // frames 1 to 19 are sent (each frame is sent one PLP_FRAME after it closes)
+  for (int i = 0; i < 20; ++i)
+    ProfileFrame(i);
+  const std::uint64_t subscribed = SettledBytesSent();
+  CHECK(subscribed > 0);
+
+  // stopped: frames 20 to 49 are not sent
+  {
+    std::vector<std::uint8_t> control;
+    Writer(control).WriteUnsubscribe();
+    SendControl(s, control);
+  }
+  const std::uint64_t stopBefore = SettledBytesSent();
+  for (int i = 0; i < 30; ++i)
+    ProfileFrame(i);
+  PLP_MARKER(PLP_MARKER_USER, "While stopped");
+  const std::uint64_t stopAfter = SettledBytesSent();
+  CHECK_EQ(stopAfter, stopBefore);
+
+  // started again at Summary detail: frames 50 to 69 are sent, without scopes
+  {
+    std::vector<std::uint8_t> control;
+    Subscribe subscribe;
+    subscribe.detail = Detail::Summary;
+    Writer(control).Write(subscribe);
+    SendControl(s, control);
+  }
+  for (int i = 0; i < 20; ++i)
+    ProfileFrame(i);
+  const std::uint64_t restarted = SettledBytesSent();
+  CHECK(restarted > stopAfter);
+  std::printf("  bytes sent: %llu subscribed, %llu after 30 stopped frames, %llu after restarting\n", static_cast<unsigned long long>(subscribed),
+    static_cast<unsigned long long>(stopAfter - stopBefore), static_cast<unsigned long long>(restarted));
+
+  Capture live;
+  bool ok = true;
+  for (;;)
+  {
+    char buffer[65536];
+    const int received = static_cast<int>(recv(s, buffer, sizeof(buffer), 0));
+    if (received <= 0)
+      break; // the receive timeout: everything sent has been read
+    ok &= live.Feed(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(buffer), static_cast<std::size_t>(received))).Ok();
+  }
+
+  CloseSocket(s);
+#if defined(_WIN32)
+  WSACleanup();
+#endif
+  plp_shutdown();
+
+  CHECK(ok);
+  CHECK(live.HasHello());
+  CHECK(live.GetHello().detail == Detail::Full);
+  CHECK(live.GetHello().producer.rfind("PlasmaProfilerSdk ", 0) == 0);
+
+  // frame 1 is the time between plp_init and the first PLP_FRAME, so it has no scopes
+  std::size_t early = 0, earlyWithScopes = 0, stopped = 0, late = 0, lateWithScopes = 0;
+  for (const FrameRecord& f : live.GetFrames())
+  {
+    const std::uint64_t index = f.frame.frameIndex;
+    if (index <= 19)
+    {
+      ++early;
+      earlyWithScopes += f.threadScopes.empty() ? 0 : 1;
+    }
+    else if (index <= 49)
+      ++stopped;
+    else
+    {
+      ++late;
+      lateWithScopes += f.threadScopes.empty() ? 0 : 1;
+    }
+  }
+  CHECK_EQ(early, 19u);
+  CHECK_EQ(earlyWithScopes, 18u);
+  CHECK_EQ(stopped, 0u);
+  CHECK_EQ(late, 20u);
+  CHECK_EQ(lateWithScopes, 0u);
+  CHECK(live.GetMarkers().empty());
+
+  // the file has every frame, with scopes, and the marker
+  const std::optional<Capture> file = Capture::Load(path);
+  CHECK(file.has_value());
+  if (file)
+  {
+    std::size_t withScopes = 0;
+    for (const FrameRecord& f : file->GetFrames())
+      withScopes += f.threadScopes.empty() ? 0 : 1;
+    CHECK_EQ(file->GetFrames().size(), 71u);
+    CHECK(withScopes >= 70u);
+    CHECK_EQ(file->GetMarkers().size(), 1u);
+  }
+  std::filesystem::remove(path);
+}
+
+// Frame detail sends the top PLP_FRAME_DETAIL_DEPTH levels of scopes, and the thread mask leaves out other threads.
+TEST(SdkDetailGatesScopeDepth)
+{
+  const std::uint16_t port = 18115;
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = port;
+  CHECK_EQ(plp_init(&config), 0);
+
+#if defined(_WIN32)
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+
+  const Socket s = ConnectToSdk(port, 300);
+  CHECK(s != InvalidSocket);
+  {
+    std::vector<std::uint8_t> control;
+    Subscribe subscribe;
+    subscribe.detail = Detail::Frame;
+    subscribe.threadMask = ThreadMask::Main;
+    Writer(control).Write(subscribe);
+    SendControl(s, control);
+  }
+
+  std::thread worker([] {
+    PLP_THREAD_NAME("Worker 0", PLP_THREAD_WORKER);
+    PLP_SCOPE("Job");
+    Spin(std::chrono::microseconds(100));
+  });
+  worker.join();
+
+  for (int i = 0; i < 5; ++i)
+  {
+    PLP_FRAME();
+    // eight nested levels; Frame detail keeps depths 0 to PLP_FRAME_DETAIL_DEPTH - 1
+    for (int d = 0; d < 8; ++d)
+      PLP_SCOPE_BEGIN("Nested");
+    Spin(std::chrono::microseconds(50));
+    for (int d = 0; d < 8; ++d)
+      PLP_SCOPE_END();
+  }
+  SettledBytesSent();
+
+  Capture live;
+  for (;;)
+  {
+    char buffer[65536];
+    const int received = static_cast<int>(recv(s, buffer, sizeof(buffer), 0));
+    if (received <= 0)
+      break;
+    live.Feed(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(buffer), static_cast<std::size_t>(received)));
+  }
+  CloseSocket(s);
+#if defined(_WIN32)
+  WSACleanup();
+#endif
+  plp_shutdown();
+
+  int maxDepth = -1;
+  std::size_t scopes = 0;
+  bool job = false;
+  for (const FrameRecord& f : live.GetFrames())
+  {
+    for (const ScopesPacket& p : f.threadScopes)
+    {
+      for (const Scope& sc : p.scopes)
+      {
+        maxDepth = std::max<int>(maxDepth, sc.depth);
+        ++scopes;
+        job |= live.GetString(sc.nameId) == "Job";
+      }
+    }
+  }
+  CHECK(scopes > 0);
+  CHECK_EQ(maxDepth, PLP_FRAME_DETAIL_DEPTH - 1);
+  CHECK(!job);
+}
+
+// A taken port is not fatal: the SDK binds one of the next nine and reports it.
+TEST(SdkFallsBackToTheNextPort)
+{
+  const std::uint16_t port = 18120;
+
+#if defined(_WIN32)
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+
+  // another program holds the port
+  Socket blocker = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  sockaddr_in address = {};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(port);
+  address.sin_addr.s_addr = htonl(INADDR_ANY);
+  CHECK(bind(blocker, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+  CHECK(listen(blocker, 1) == 0);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = port;
+  CHECK_EQ(plp_init(&config), 0);
+
+  plp_stats stats;
+  plp_get_stats(&stats);
+  CHECK_EQ(stats.listen_port, port + 1);
+
+  const Socket s = ConnectToSdk(stats.listen_port, 300);
+  CHECK(s != InvalidSocket);
+  CHECK(plp_is_connected());
+  if (s != InvalidSocket)
+    CloseSocket(s);
+
+  plp_shutdown();
+  plp_get_stats(&stats);
+  CHECK_EQ(stats.listen_port, 0);
+
+  CloseSocket(blocker);
+#if defined(_WIN32)
+  WSACleanup();
+#endif
 }
