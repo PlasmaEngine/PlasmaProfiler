@@ -328,6 +328,7 @@ int main(int argc, char** argv)
   /* the port can be one of the next nine when the default one is taken, for example by a second instance */
   plp_get_stats(&stats);
   printf("Profiling for %.1f s; connect a viewer to port %u\n", seconds, (unsigned)stats.listen_port);
+  fflush(stdout); /* scripts that start the sample read the port from its output, which may be a pipe or a file */
   PLP_MARKER(PLP_MARKER_SCENE, "Sample started");
 
   LockInit(&g_jobs.lock, &g_jobs.changed);
