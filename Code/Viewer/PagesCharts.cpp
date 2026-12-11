@@ -587,7 +587,7 @@ namespace ppv
     const auto& packets = s.cap.GetMemory();
     if (packets.empty())
     {
-      EmptyState(rect, "No memory data", "To fill this page, the application needs to report its allocators: a Memory packet per frame with the bytes of each category. Snapshots arrive at the Full and Deep detail levels.");
+      EmptyState(rect, "No memory data", "To fill this page, report allocations with plp_memory_alloc and plp_memory_free, or totals with PLP_MEMORY and PLP_GPU_MEMORY. Live, memory arrives at the Full and Deep detail levels.");
       return;
     }
 

@@ -298,7 +298,7 @@ namespace ppv
 
     if (stats.gpu.empty())
     {
-      EmptyState(rect, "No GPU timing in these frames", "To fill this page, the application needs to time its GPU work with timestamp queries and send it as GPU packets. GPU timing arrives a few frames late, so the newest frames may still be waiting for it.");
+      EmptyState(rect, "No GPU timing in these frames", "To fill this page, time the GPU work with plasma_profiler_d3d12.h or plasma_profiler_vulkan.h, or report your own timestamp queries with plp_gpu_pass. GPU timing arrives a few frames late, so the newest frames may still be waiting for it.");
       return;
     }
 

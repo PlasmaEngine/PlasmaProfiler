@@ -11,6 +11,12 @@
  *   accepts one viewer at a time, sends the outbox and reads control packets.
  * - The viewer's subscription (stopped or not, detail level, thread mask) only changes what it is sent. When it asks
  *   for less than everything, a frame is encoded twice: in full for the file, filtered for the viewer.
+ * - GPU passes are converted to CPU time when they are reported and wait in a buffer until their frame has been sent.
+ *   Then they go out as Gpu packets, and the frame is sent again with its GPU time; the newest Frame packet wins.
+ * - Memory categories live in a fixed table behind their own lock, so allocator hooks never wait for frame encoding.
+ *   plp_frame() takes a snapshot of the table, which goes out as one Memory packet with the frame.
+ * - A frame longer than twice the budget is a hitch: it is flagged and followed by a Hitch packet that names the main
+ *   thread scopes that took the most time above their usual (median) time.
  */
 
 /* Strict -std=c99 hides POSIX: ask for clock_gettime and CLOCK_MONOTONIC (POSIX 2008), syscall (glibc and musl) and
@@ -91,8 +97,11 @@ enum
   PPRF_THREADS = 4,
   PPRF_FRAME = 5,
   PPRF_SCOPES = 6,
+  PPRF_GPU = 7,
   PPRF_COUNTERS = 8,
+  PPRF_MEMORY = 9,
   PPRF_MARKER = 10,
+  PPRF_HITCH = 11,
   PPRF_SUBSCRIBE = 64,
   PPRF_UNSUBSCRIBE = 65,
   PPRF_SET_THRESHOLD = 66,
@@ -104,10 +113,16 @@ enum
   PPRF_THREAD_MASK_ALL = 0xFF,
 
   PPRF_FRAME_STRADDLE = 1,
+  PPRF_FRAME_GPU_PENDING = 2,
+  PPRF_FRAME_HITCH = 4,
   PPRF_SCOPE_STRADDLE = 1,
 
   PLP_MAX_DEPTH = 255,
-  PLP_PORT_ATTEMPTS = 10
+  PLP_PORT_ATTEMPTS = 10,
+  PLP_FRAME_RING = 256,          /* frames remembered for GPU passes that arrive late; older passes are dropped */
+  PLP_GPU_SETTLE_FRAMES = 32,    /* a frame this far behind one with GPU results gets none: it stops waiting */
+  PLP_MAX_GPU_RECORDS = 65536,   /* GPU passes waiting for their frame */
+  PLP_GPU_QUEUES = 3
 };
 
 #define PPRF_FILE_MAGIC 0x46525050u
@@ -336,6 +351,57 @@ typedef struct plp_counter_value
   double value;
 } plp_counter_value;
 
+/* ---- memory ---- */
+
+typedef struct plp_memory_category_state
+{
+  uint32_t name_id;
+  uint32_t parent;          /* category index + 1, 0 = top level */
+  int64_t own_bytes;        /* bytes of this category itself, children excluded */
+  int64_t bytes;            /* bytes of this category and its children */
+  int64_t own_allocations;  /* live allocations of this category itself */
+  uint64_t allocs;          /* cumulative */
+  uint64_t frees;           /* cumulative */
+  int64_t peak_bytes;       /* highest 'bytes' ever, also between snapshots */
+} plp_memory_category_state;
+
+typedef struct plp_memory_value
+{
+  uint32_t name_id;
+  uint64_t bytes;
+} plp_memory_value;
+
+/* Memory categories, guarded by their own lock so allocator hooks never wait for frame encoding. Categories outlive a
+   shutdown, as allocations do. */
+static struct
+{
+  plp_lock lock;
+  uint32_t count;
+  plp_memory_category_state categories[PLP_MAX_MEMORY_CATEGORIES];
+  uint32_t gpu_count;
+  plp_memory_value gpu[PLP_MAX_MEMORY_CATEGORIES];
+} mem = {.lock = PLP_LOCK_INIT};
+
+/* One Memory packet's worth of the table, taken when a frame closes. */
+typedef struct plp_memory_snapshot
+{
+  uint64_t time_us;
+  uint32_t count;
+  struct
+  {
+    uint32_t name_id;
+    uint32_t parent_name_id;
+    uint32_t parent;
+    uint64_t live_bytes;
+    uint64_t peak_bytes;
+    uint64_t allocs;
+    uint64_t frees;
+    uint64_t live_allocations;
+  } allocators[PLP_MAX_MEMORY_CATEGORIES];
+  uint32_t gpu_count;
+  plp_memory_value gpu[PLP_MAX_MEMORY_CATEGORIES];
+} plp_memory_snapshot;
+
 typedef struct plp_frame_info
 {
   uint64_t index;
@@ -343,7 +409,43 @@ typedef struct plp_frame_info
   uint64_t end_us;
   plp_counter_value* counters;
   size_t counter_count;
+  const plp_memory_snapshot* memory; /* NULL when no category exists */
 } plp_frame_info;
+
+/* ---- GPU ---- */
+
+typedef struct plp_gpu_calibration
+{
+  int valid;
+  uint64_t cpu_us;
+  uint64_t gpu_ticks;
+  uint64_t ticks_per_second;
+} plp_gpu_calibration;
+
+/* A reported GPU pass, converted to the SDK clock, waiting until its frame has been sent. */
+typedef struct plp_gpu_record
+{
+  uint64_t frame_index;
+  uint64_t begin_us;
+  uint64_t end_us;
+  uint32_t name_id;
+  uint32_t draws;
+  uint32_t dispatches;
+  uint32_t barriers;
+  uint8_t queue;
+  uint8_t flags;
+} plp_gpu_record;
+
+/* A frame already sent, kept so GPU passes can find it and it can be sent again with its GPU time. */
+typedef struct plp_sent_frame
+{
+  uint64_t index; /* 0 = empty */
+  uint64_t begin_us;
+  uint64_t end_us;
+  uint16_t flags;      /* as sent to the file */
+  uint16_t live_flags; /* as sent to the viewer */
+  uint64_t gpu_us;     /* GPU time so far: how long at least one queue was busy with the frame's passes */
+} plp_sent_frame;
 
 static struct
 {
@@ -377,6 +479,27 @@ static struct
   plp_buffer encoded;      /* scratch for one plp_frame() call */
   plp_buffer live_encoded; /* the same frame filtered for the viewer, when it asked for less than everything */
   float discard_threshold_ms;
+
+  plp_memory_snapshot pending_memory; /* the memory of the pending frame */
+  plp_memory_snapshot last_memory;    /* the memory of the last frame, taken by plp_shutdown */
+
+  /* GPU passes */
+  plp_gpu_calibration gpu_calibration[PLP_GPU_QUEUES + 1]; /* per queue, then the one for all queues */
+  int gpu_active;           /* a calibration point arrived: frames are sent as waiting for GPU timing */
+  uint64_t gpu_frame;       /* frame of the passes reported next; 0 = the frame in which they began */
+  plp_gpu_record* gpu_records;
+  size_t gpu_record_count;
+  size_t gpu_record_capacity;
+  int gpu_last_valid;       /* gpu_records[gpu_record_count - 1] is the pass reported last */
+  plp_sent_frame sent_frames[PLP_FRAME_RING];
+  uint64_t last_sent_frame; /* index of the newest frame sent */
+  uint64_t gpu_newest_frame; /* the newest frame with GPU results */
+  int gpu_settle_all;        /* at shutdown: no frame waits for GPU timing any more */
+
+  /* hitches: per string id, the usual self time of a main thread scope in one frame */
+  struct plp_usual_time* usual;
+  uint32_t usual_capacity;
+  uint32_t main_frames; /* frames that had main thread scopes */
 
   FILE* file;
 
@@ -634,6 +757,7 @@ typedef struct plp_live_filter
 {
   uint32_t max_depth;  /* scopes at this depth and deeper are left out; 0 sends none */
   uint8_t thread_mask; /* ThreadMask bits */
+  uint8_t detail;      /* PPRF_DETAIL_*: GPU passes from Frame, memory from Full */
 } plp_live_filter;
 
 static uint8_t plp_thread_mask_bit(uint8_t kind)
@@ -641,14 +765,14 @@ static uint8_t plp_thread_mask_bit(uint8_t kind)
   return kind <= PLP_THREAD_OTHER ? (uint8_t)(1u << kind) : (uint8_t)8u;
 }
 
-static size_t plp_begin_frame_packet(plp_buffer* b, const plp_frame_info* frame)
+static size_t plp_write_frame_packet(plp_buffer* b, uint64_t index, uint64_t begin_us, uint64_t end_us, uint64_t gpu_us, uint16_t flags)
 {
   const size_t start = b->size;
-  const size_t p = plp_begin_packet(b, PPRF_FRAME, 0);
-  plp_var(b, frame->index);
-  plp_var(b, frame->begin_us);
-  plp_var(b, frame->end_us - frame->begin_us);
-  plp_var(b, 0); /* GPU us */
+  const size_t p = plp_begin_packet(b, PPRF_FRAME, flags);
+  plp_var(b, index);
+  plp_var(b, begin_us);
+  plp_var(b, plp_clamp32(end_us - begin_us));
+  plp_var(b, plp_clamp32(gpu_us));
   plp_var(b, 0); /* wait us */
   plp_end_packet(b, p);
   return start;
@@ -720,18 +844,540 @@ static void plp_encode_counters(plp_buffer* b, const plp_frame_info* frame)
   plp_end_packet(b, p);
 }
 
-/* Encodes 'frame' in full into 'b' and, when 'live' is given, filtered by 'filter' into 'live'. */
+/* ---- hitches (g.lock held) ---- */
+
+typedef struct plp_culprit
+{
+  uint32_t name_id;
+  float ms;
+  float usual_ms;
+} plp_culprit;
+
+typedef struct plp_name_time
+{
+  uint32_t name_id;
+  uint32_t self_us;
+} plp_name_time;
+
+/* The running median of a scope's self time per frame, over the frames in which it ran. */
+struct plp_usual_time
+{
+  float median_us;
+  uint32_t frames;
+};
+
+static int plp_compare_name_times(const void* a, const void* b)
+{
+  const plp_name_time* na = (const plp_name_time*)a;
+  const plp_name_time* nb = (const plp_name_time*)b;
+  return na->name_id < nb->name_id ? -1 : na->name_id > nb->name_id ? 1 : 0;
+}
+
+/* The usual self time of a scope in one frame: the median over all frames, which is 0 for a scope that runs in fewer
+   than half of them. So a scope that only runs in hitches is named as their culprit, not taken as usual. */
+static float plp_usual_us(uint32_t name_id)
+{
+  const struct plp_usual_time* u;
+
+  if (name_id >= g.usual_capacity)
+    return 0.0f;
+  u = &g.usual[name_id];
+  return (uint64_t)u->frames * 2u < (uint64_t)g.main_frames ? 0.0f : u->median_us;
+}
+
+/* Moves the running median towards 'self_us': a step of 2 % of the estimate, at least 1 us. */
+static void plp_update_usual(uint32_t name_id, uint64_t self_us)
+{
+  struct plp_usual_time* u;
+  const float x = (float)self_us;
+  float step;
+
+  if (name_id >= g.usual_capacity)
+  {
+    uint32_t capacity = g.usual_capacity ? g.usual_capacity : 256;
+    struct plp_usual_time* grown;
+    while (capacity <= name_id)
+      capacity *= 2;
+    grown = (struct plp_usual_time*)realloc(g.usual, capacity * sizeof(struct plp_usual_time));
+    if (!grown)
+      return;
+    memset(grown + g.usual_capacity, 0, (capacity - g.usual_capacity) * sizeof(struct plp_usual_time));
+    g.usual = grown;
+    g.usual_capacity = capacity;
+  }
+
+  u = &g.usual[name_id];
+  if (u->frames++ == 0)
+  {
+    u->median_us = x;
+    return;
+  }
+
+  step = u->median_us * 0.02f;
+  if (step < 1.0f)
+    step = 1.0f;
+  if (x > u->median_us)
+    u->median_us = x - u->median_us < step ? x : u->median_us + step;
+  else if (x < u->median_us)
+    u->median_us = u->median_us - x < step ? x : u->median_us - step;
+}
+
+/* Self time of each record of one thread, sorted by begin: its duration less that of its direct children. */
+static void plp_self_times(const plp_record* records, size_t count, plp_name_time* out)
+{
+  size_t stack[PLP_MAX_DEPTH + 1];
+  size_t top = 0;
+  size_t i;
+
+  for (i = 0; i < count; ++i)
+  {
+    out[i].name_id = records[i].name_id;
+    out[i].self_us = plp_clamp32(records[i].end_us - records[i].begin_us);
+
+    while (top > 0 && records[stack[top - 1]].depth >= records[i].depth)
+      --top;
+    if (top > 0)
+    {
+      plp_name_time* parent = &out[stack[top - 1]];
+      parent->self_us = parent->self_us > out[i].self_us ? parent->self_us - out[i].self_us : 0;
+    }
+    if (top < PLP_MAX_DEPTH + 1)
+      stack[top++] = i;
+  }
+}
+
+/* Sums the main thread's self time per scope name, finds the culprits of a hitch (when 'culprits' is given): the three
+   scopes most above their usual time, then adds this frame to the usual times. */
+static void plp_main_thread_times(const plp_record* records, size_t count, plp_culprit* culprits)
+{
+  static plp_name_time* times;
+  static size_t capacity;
+  size_t i;
+  size_t names = 0;
+
+  if (count == 0)
+    return;
+  if (capacity < count)
+  {
+    plp_name_time* grown = (plp_name_time*)realloc(times, count * sizeof(plp_name_time));
+    if (!grown)
+      return;
+    times = grown;
+    capacity = count;
+  }
+
+  plp_self_times(records, count, times);
+  qsort(times, count, sizeof(plp_name_time), plp_compare_name_times);
+
+  /* one entry per name, with the frame's total; self times of one frame fit 32 bits */
+  for (i = 0; i < count;)
+  {
+    const uint32_t name_id = times[i].name_id;
+    uint64_t total = 0;
+    for (; i < count && times[i].name_id == name_id; ++i)
+      total += times[i].self_us;
+    times[names].name_id = name_id;
+    times[names].self_us = plp_clamp32(total);
+    ++names;
+  }
+
+  if (culprits)
+  {
+    for (i = 0; i < names; ++i)
+    {
+      const float ms = (float)times[i].self_us / 1000.0f;
+      const float usual_ms = plp_usual_us(times[i].name_id) / 1000.0f;
+      int slot;
+
+      if (ms <= usual_ms)
+        continue;
+
+      /* keep the three that exceed their usual time the most, largest first */
+      for (slot = 3; slot > 0 && (culprits[slot - 1].name_id == 0 || ms - usual_ms > culprits[slot - 1].ms - culprits[slot - 1].usual_ms); --slot)
+      {
+        if (slot < 3)
+          culprits[slot] = culprits[slot - 1];
+      }
+      if (slot < 3)
+      {
+        culprits[slot].name_id = times[i].name_id;
+        culprits[slot].ms = ms;
+        culprits[slot].usual_ms = usual_ms;
+      }
+    }
+  }
+
+  ++g.main_frames;
+  for (i = 0; i < names; ++i)
+    plp_update_usual(times[i].name_id, times[i].self_us);
+}
+
+static void plp_encode_hitch(plp_buffer* b, uint64_t frame_index, float frame_ms, const plp_culprit* culprits)
+{
+  const size_t p = plp_begin_packet(b, PPRF_HITCH, 0);
+  int i;
+
+  plp_var(b, frame_index);
+  plp_f32(b, frame_ms);
+  for (i = 0; i < 3; ++i)
+  {
+    plp_var(b, culprits[i].name_id);
+    plp_f32(b, culprits[i].ms);
+    plp_f32(b, culprits[i].usual_ms);
+  }
+  plp_var(b, 0); /* no stall stack */
+  plp_end_packet(b, p);
+}
+
+/* ---- memory (g.lock held) ---- */
+
+/* Copies the category table into 'out', with each category's bytes including its children's. */
+static const plp_memory_snapshot* plp_take_memory_snapshot(plp_memory_snapshot* out, uint64_t time_us)
+{
+  int64_t allocations[PLP_MAX_MEMORY_CATEGORIES];
+  uint64_t allocs[PLP_MAX_MEMORY_CATEGORIES];
+  uint64_t frees[PLP_MAX_MEMORY_CATEGORIES];
+  uint32_t i;
+
+  plp_lock_acquire(&mem.lock);
+
+  if (mem.count == 0 && mem.gpu_count == 0)
+  {
+    plp_lock_release(&mem.lock);
+    return NULL;
+  }
+
+  for (i = 0; i < mem.count; ++i)
+  {
+    allocations[i] = mem.categories[i].own_allocations;
+    allocs[i] = mem.categories[i].allocs;
+    frees[i] = mem.categories[i].frees;
+  }
+
+  /* a parent always has a lower index than its children, so one pass from the back sums the counts of every subtree */
+  for (i = mem.count; i-- > 0;)
+  {
+    const uint32_t parent = mem.categories[i].parent;
+    if (parent != 0)
+    {
+      allocations[parent - 1] += allocations[i];
+      allocs[parent - 1] += allocs[i];
+      frees[parent - 1] += frees[i];
+    }
+  }
+
+  out->time_us = time_us;
+  out->count = mem.count;
+  for (i = 0; i < mem.count; ++i)
+  {
+    const plp_memory_category_state* c = &mem.categories[i];
+
+    out->allocators[i].name_id = c->name_id;
+    out->allocators[i].parent = c->parent;
+    out->allocators[i].parent_name_id = c->parent ? mem.categories[c->parent - 1].name_id : 0;
+    out->allocators[i].live_bytes = c->bytes > 0 ? (uint64_t)c->bytes : 0;
+    out->allocators[i].peak_bytes = c->peak_bytes > 0 ? (uint64_t)c->peak_bytes : 0;
+    out->allocators[i].allocs = allocs[i];
+    out->allocators[i].frees = frees[i];
+    out->allocators[i].live_allocations = allocations[i] > 0 ? (uint64_t)allocations[i] : 0;
+  }
+
+  out->gpu_count = mem.gpu_count;
+  memcpy(out->gpu, mem.gpu, mem.gpu_count * sizeof(plp_memory_value));
+
+  plp_lock_release(&mem.lock);
+  return out;
+}
+
+static void plp_encode_memory(plp_buffer* b, uint64_t frame_index, const plp_memory_snapshot* m)
+{
+  const size_t p = plp_begin_packet(b, PPRF_MEMORY, 0);
+  uint32_t i;
+
+  plp_var(b, m->time_us);
+  plp_var(b, frame_index);
+  plp_var(b, 0); /* generation: no leak tracking */
+  plp_var(b, m->count);
+  for (i = 0; i < m->count; ++i)
+  {
+    plp_var(b, m->allocators[i].name_id);
+    plp_var(b, m->allocators[i].parent_name_id);
+    plp_var(b, m->allocators[i].live_bytes);
+    plp_var(b, m->allocators[i].peak_bytes);
+    plp_var(b, m->allocators[i].allocs);
+    plp_var(b, m->allocators[i].frees);
+    plp_var(b, m->allocators[i].live_allocations);
+    plp_var(b, i + 1);                    /* allocator id */
+    plp_var(b, m->allocators[i].parent); /* parent allocator id */
+  }
+  plp_var(b, m->gpu_count);
+  for (i = 0; i < m->gpu_count; ++i)
+  {
+    plp_var(b, m->gpu[i].name_id);
+    plp_var(b, m->gpu[i].bytes);
+  }
+  plp_end_packet(b, p);
+}
+
+/* ---- GPU passes (g.lock held) ---- */
+
+static plp_sent_frame* plp_find_sent_frame(uint64_t index)
+{
+  plp_sent_frame* f = &g.sent_frames[index % PLP_FRAME_RING];
+  return index != 0 && f->index == index ? f : NULL;
+}
+
+/* The frame during which 'time_us' fell: the current one, the pending one or one already sent. 0 when it is too old. */
+static uint64_t plp_frame_at(uint64_t time_us)
+{
+  uint64_t index;
+
+  if (time_us >= g.frame_begin_us)
+    return g.frame_index;
+  if (g.has_pending && time_us >= g.pending.begin_us)
+    return g.pending.index;
+
+  for (index = g.last_sent_frame; index > 0 && index + PLP_FRAME_RING > g.last_sent_frame; --index)
+  {
+    const plp_sent_frame* f = plp_find_sent_frame(index);
+    if (!f)
+      break;
+    if (time_us >= f->begin_us)
+      return index;
+  }
+  return 0;
+}
+
+static int plp_compare_gpu_records(const void* a, const void* b)
+{
+  const plp_gpu_record* ra = (const plp_gpu_record*)a;
+  const plp_gpu_record* rb = (const plp_gpu_record*)b;
+
+  if (ra->frame_index != rb->frame_index)
+    return ra->frame_index < rb->frame_index ? -1 : 1;
+  if (ra->queue != rb->queue)
+    return ra->queue < rb->queue ? -1 : 1;
+  if (ra->begin_us != rb->begin_us)
+    return ra->begin_us < rb->begin_us ? -1 : 1;
+  return 0;
+}
+
+typedef struct plp_interval
+{
+  uint64_t begin;
+  uint64_t end;
+} plp_interval;
+
+static int plp_compare_intervals(const void* a, const void* b)
+{
+  const plp_interval* ia = (const plp_interval*)a;
+  const plp_interval* ib = (const plp_interval*)b;
+  return ia->begin < ib->begin ? -1 : ia->begin > ib->begin ? 1 : 0;
+}
+
+/* How long at least one of the passes ran: overlapping passes (async compute next to graphics) count once, and the
+   gaps in which every queue waited count not at all. */
+static uint64_t plp_busy_us(const plp_gpu_record* records, size_t count)
+{
+  static plp_interval* intervals;
+  static size_t capacity;
+  uint64_t busy = 0;
+  uint64_t begin = 0;
+  uint64_t end = 0;
+  size_t n = 0;
+  size_t i;
+
+  if (capacity < count)
+  {
+    plp_interval* grown = (plp_interval*)realloc(intervals, count * sizeof(plp_interval));
+    if (!grown)
+      return 0;
+    intervals = grown;
+    capacity = count;
+  }
+
+  for (i = 0; i < count; ++i)
+  {
+    if ((records[i].flags & (PLP_GPU_PASS_NO_TIMING | PLP_GPU_PASS_VIEW)) || records[i].end_us <= records[i].begin_us)
+      continue;
+    intervals[n].begin = records[i].begin_us;
+    intervals[n].end = records[i].end_us;
+    ++n;
+  }
+  if (n == 0)
+    return 0;
+
+  qsort(intervals, n, sizeof(plp_interval), plp_compare_intervals);
+  begin = intervals[0].begin;
+  end = intervals[0].end;
+  for (i = 1; i < n; ++i)
+  {
+    if (intervals[i].begin > end)
+    {
+      busy += end - begin;
+      begin = intervals[i].begin;
+    }
+    if (intervals[i].end > end)
+      end = intervals[i].end;
+  }
+  return busy + (end - begin);
+}
+
+/* Frames with no GPU work (start-up, a loading screen) get no results: once a much newer frame has its results, or
+   at shutdown, they are sent again without GpuPending so the viewer stops waiting for them. */
+static void plp_settle_gpu(plp_buffer* b, plp_buffer* live)
+{
+  uint64_t index;
+  uint64_t upto;
+
+  if (g.gpu_settle_all)
+    upto = g.last_sent_frame;
+  else if (g.gpu_newest_frame > PLP_GPU_SETTLE_FRAMES)
+    upto = g.gpu_newest_frame - PLP_GPU_SETTLE_FRAMES;
+  else
+    return;
+
+  for (index = g.last_sent_frame; index > 0 && index + PLP_FRAME_RING > g.last_sent_frame; --index)
+  {
+    plp_sent_frame* f = &g.sent_frames[index % PLP_FRAME_RING];
+    if (index > upto || f->index != index || !(f->flags & PPRF_FRAME_GPU_PENDING))
+      continue;
+    f->flags = (uint16_t)(f->flags & ~PPRF_FRAME_GPU_PENDING);
+    f->live_flags = (uint16_t)(f->live_flags & ~PPRF_FRAME_GPU_PENDING);
+    plp_write_frame_packet(b, f->index, f->begin_us, f->end_us, f->gpu_us, f->flags);
+    if (live)
+      plp_write_frame_packet(live, f->index, f->begin_us, f->end_us, f->gpu_us, f->live_flags);
+  }
+}
+
+/* Sends the GPU passes of every frame sent so far, and those frames again with their GPU time. */
+static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter* filter)
+{
+  size_t i = 0;
+  size_t kept = 0;
+  size_t ready = 0;
+
+  if (g.gpu_record_count == 0)
+  {
+    plp_settle_gpu(b, live);
+    return;
+  }
+
+  /* the passes of frames not sent yet stay; the rest go out, grouped by frame */
+  qsort(g.gpu_records, g.gpu_record_count, sizeof(plp_gpu_record), plp_compare_gpu_records);
+  while (ready < g.gpu_record_count && g.gpu_records[ready].frame_index <= g.last_sent_frame)
+    ++ready;
+
+  while (i < ready)
+  {
+    const uint64_t frame_index = g.gpu_records[i].frame_index;
+    plp_sent_frame* f = plp_find_sent_frame(frame_index);
+    size_t first = i;
+    size_t n;
+
+    while (i < ready && g.gpu_records[i].frame_index == frame_index)
+      ++i;
+    n = i - first;
+
+    if (!f)
+    {
+      g.stats.gpu_passes_dropped += n;
+      continue;
+    }
+
+    {
+      int pass;
+      size_t p = plp_begin_packet(b, PPRF_GPU, 0);
+      size_t lp = 0;
+      const int to_live = live && filter->detail != PPRF_DETAIL_SUMMARY;
+      plp_buffer* outputs[2];
+      int output_count = 0;
+      int o;
+
+      outputs[output_count++] = b;
+      if (to_live)
+      {
+        lp = plp_begin_packet(live, PPRF_GPU, 0);
+        outputs[output_count++] = live;
+      }
+
+      for (o = 0; o < output_count; ++o)
+      {
+        plp_var(outputs[o], frame_index);
+        plp_u8(outputs[o], 0); /* GPU index */
+        plp_var(outputs[o], n);
+      }
+
+      for (pass = 0; pass < (int)n; ++pass)
+      {
+        const plp_gpu_record* r = &g.gpu_records[first + (size_t)pass];
+        const uint64_t begin = r->begin_us > f->begin_us ? r->begin_us : f->begin_us;
+        uint32_t occurrence = 0;
+        int earlier;
+
+        for (earlier = 0; earlier < pass; ++earlier)
+          occurrence += g.gpu_records[first + (size_t)earlier].name_id == r->name_id;
+
+        for (o = 0; o < output_count; ++o)
+        {
+          plp_var(outputs[o], r->name_id);
+          plp_var(outputs[o], occurrence);
+          plp_u8(outputs[o], r->queue);
+          plp_var(outputs[o], plp_clamp32(begin - f->begin_us));
+          plp_var(outputs[o], plp_clamp32(r->end_us > begin ? r->end_us - begin : 0));
+          plp_var(outputs[o], 0); /* CPU time to record: not measured */
+          plp_var(outputs[o], r->draws);
+          plp_var(outputs[o], r->dispatches);
+          plp_var(outputs[o], r->barriers);
+          plp_u8(outputs[o], r->flags);
+        }
+      }
+
+      plp_end_packet(b, p);
+      if (to_live)
+        plp_end_packet(live, lp);
+      g.stats.gpu_passes_sent += n;
+    }
+
+    if (frame_index > g.gpu_newest_frame)
+      g.gpu_newest_frame = frame_index;
+
+    /* the frame again, with its GPU time; passes of one frame that arrive in several batches add up */
+    f->gpu_us += plp_busy_us(&g.gpu_records[first], n);
+    f->flags = (uint16_t)(f->flags & ~PPRF_FRAME_GPU_PENDING);
+    f->live_flags = (uint16_t)(f->live_flags & ~PPRF_FRAME_GPU_PENDING);
+    plp_write_frame_packet(b, f->index, f->begin_us, f->end_us, f->gpu_us, f->flags);
+    if (live)
+      plp_write_frame_packet(live, f->index, f->begin_us, f->end_us, f->gpu_us, f->live_flags);
+  }
+
+  for (i = ready; i < g.gpu_record_count; ++i)
+    g.gpu_records[kept++] = g.gpu_records[i];
+  g.gpu_record_count = kept;
+  g.gpu_last_valid = 0;
+  plp_settle_gpu(b, live);
+}
+
+/* ---- frames (g.lock held) ---- */
+
+/* Encodes 'frame' in full into 'b' and, when 'live' is given, filtered by 'filter' into 'live'. Then its hitch, its
+   memory and the GPU passes that are ready. */
 static void plp_encode_frame(plp_buffer* b, const plp_frame_info* frame, plp_buffer* live, const plp_live_filter* filter)
 {
   static plp_record* records;
   static size_t record_capacity;
 
   plp_thread* t;
-  uint16_t frame_flags = 0;
-  uint16_t live_flags = 0;
+  const uint64_t cpu_us = frame->end_us - frame->begin_us;
+  const int hitch = (double)plp_clamp32(cpu_us) / 1000.0 > g.config.frame_budget_ms * 2.0;
+  plp_culprit culprits[3];
+  uint16_t frame_flags = (uint16_t)((hitch ? PPRF_FRAME_HITCH : 0) | (g.gpu_active ? PPRF_FRAME_GPU_PENDING : 0));
+  uint16_t live_flags = frame_flags;
   /* the Frame packet goes first; its Straddle flag is patched once the scopes are known */
-  const size_t frame_packet = plp_begin_frame_packet(b, frame);
-  const size_t live_packet = live ? plp_begin_frame_packet(live, frame) : 0;
+  const size_t frame_packet = plp_write_frame_packet(b, frame->index, frame->begin_us, frame->end_us, 0, frame_flags);
+  const size_t live_packet = live ? plp_write_frame_packet(live, frame->index, frame->begin_us, frame->end_us, 0, live_flags) : 0;
+
+  memset(culprits, 0, sizeof(culprits));
 
   for (t = g.threads; t; t = t->next)
   {
@@ -754,18 +1400,46 @@ static void plp_encode_frame(plp_buffer* b, const plp_frame_info* frame, plp_buf
     g.stats.scopes_sent += plp_encode_scopes(b, frame, t, records, count, PLP_MAX_DEPTH, &frame_flags);
     if (live && (filter->thread_mask & plp_thread_mask_bit(t->kind)))
       plp_encode_scopes(live, frame, t, records, count, filter->max_depth, &live_flags);
+
+    if (t->kind == PLP_THREAD_MAIN)
+      plp_main_thread_times(records, count, hitch ? culprits : NULL);
   }
 
   plp_patch_frame_flags(b, frame_packet, frame_flags);
   plp_encode_counters(b, frame);
+  if (hitch)
+    plp_encode_hitch(b, frame->index, (float)plp_clamp32(cpu_us) / 1000.0f, culprits);
+  if (frame->memory)
+    plp_encode_memory(b, frame->index, frame->memory);
 
   if (live)
   {
     plp_patch_frame_flags(live, live_packet, live_flags);
     plp_encode_counters(live, frame);
+    if (hitch)
+      plp_encode_hitch(live, frame->index, (float)plp_clamp32(cpu_us) / 1000.0f, culprits);
+    if (frame->memory && filter->detail >= PPRF_DETAIL_FULL)
+      plp_encode_memory(live, frame->index, frame->memory);
   }
 
   ++g.stats.frames_sent;
+  g.stats.hitches_sent += hitch ? 1u : 0u;
+  g.stats.memory_packets_sent += frame->memory ? 1u : 0u;
+
+  /* remembered for GPU passes that arrive later */
+  {
+    plp_sent_frame* f = &g.sent_frames[frame->index % PLP_FRAME_RING];
+    f->index = frame->index;
+    f->begin_us = frame->begin_us;
+    f->end_us = frame->end_us;
+    f->flags = frame_flags;
+    f->live_flags = live_flags;
+    f->gpu_us = 0;
+    if (frame->index > g.last_sent_frame)
+      g.last_sent_frame = frame->index;
+  }
+
+  plp_flush_gpu(b, live, filter);
 }
 
 /* ---- output ---- */
@@ -830,6 +1504,7 @@ static void plp_flush_locked(const plp_frame_info* frame, uint8_t marker_categor
   connected = net.connected;
   filter.max_depth = net.detail == PPRF_DETAIL_SUMMARY ? 0 : net.detail == PPRF_DETAIL_FRAME ? PLP_FRAME_DETAIL_DEPTH : PLP_MAX_DEPTH;
   filter.thread_mask = net.thread_mask;
+  filter.detail = net.detail;
   if (connected && net.subscribed && (filter.max_depth < PLP_MAX_DEPTH || filter.thread_mask != PPRF_THREAD_MASK_ALL))
   {
     live = &g.live_encoded;
@@ -1263,6 +1938,17 @@ int plp_init(const plp_config* config)
   g.counter_count = 0;
   g.running = 1;
 
+  /* GPU timing starts over: a new session needs a new calibration point */
+  memset(g.gpu_calibration, 0, sizeof(g.gpu_calibration));
+  memset(g.sent_frames, 0, sizeof(g.sent_frames));
+  g.gpu_active = 0;
+  g.gpu_frame = 0;
+  g.gpu_record_count = 0;
+  g.gpu_last_valid = 0;
+  g.last_sent_frame = 0;
+  g.gpu_newest_frame = 0;
+  g.gpu_settle_all = 0;
+
   /* strings and threads outlive a shutdown, so cached string ids stay valid; a new session sends them again */
   g.strings_sent = 0;
   g.threads_dirty = 1;
@@ -1343,7 +2029,14 @@ void plp_shutdown(void)
   last.end_us = end_us > last.begin_us ? end_us : last.begin_us;
   last.counters = g.counters;
   last.counter_count = g.counter_count;
+  last.memory = plp_take_memory_snapshot(&g.last_memory, last.end_us);
+  g.gpu_settle_all = 1; /* the capture closes: results that have not arrived never will */
   plp_flush_locked(&last, 0, 0, 0);
+
+  /* passes for frames that never closed cannot be placed */
+  g.stats.gpu_passes_dropped += g.gpu_record_count;
+  g.gpu_record_count = 0;
+  g.gpu_last_valid = 0;
 
   if (g.file)
   {
@@ -1387,6 +2080,7 @@ void plp_frame(void)
   g.pending.end_us = now;
   g.pending.counters = g.counters;
   g.pending.counter_count = g.counter_count;
+  g.pending.memory = plp_take_memory_snapshot(&g.pending_memory, now);
   g.has_pending = 1;
 
   g.counters = NULL;
@@ -1535,6 +2229,280 @@ void plp_marker(plp_marker_category category, const char* text)
   }
 
   plp_lock_release(&g.lock);
+}
+
+uint64_t plp_time_us(void)
+{
+  return plp_now_us();
+}
+
+uint64_t plp_frame_index(void)
+{
+  uint64_t index;
+  plp_lock_acquire(&g.lock);
+  index = g.frame_index;
+  plp_lock_release(&g.lock);
+  return index;
+}
+
+/* ---- GPU ---- */
+
+static void plp_set_calibration(int slot, uint64_t cpu_us, uint64_t gpu_ticks, uint64_t ticks_per_second)
+{
+  if (ticks_per_second == 0)
+    return;
+
+  plp_lock_acquire(&g.lock);
+  g.gpu_calibration[slot].valid = 1;
+  g.gpu_calibration[slot].cpu_us = cpu_us;
+  g.gpu_calibration[slot].gpu_ticks = gpu_ticks;
+  g.gpu_calibration[slot].ticks_per_second = ticks_per_second;
+  g.gpu_active = g.running;
+  plp_lock_release(&g.lock);
+}
+
+void plp_gpu_calibrate(uint64_t cpu_us, uint64_t gpu_ticks, uint64_t ticks_per_second)
+{
+  plp_set_calibration(PLP_GPU_QUEUES, cpu_us, gpu_ticks, ticks_per_second);
+}
+
+void plp_gpu_calibrate_queue(plp_gpu_queue queue, uint64_t cpu_us, uint64_t gpu_ticks, uint64_t ticks_per_second)
+{
+  if ((unsigned)queue < PLP_GPU_QUEUES)
+    plp_set_calibration((int)queue, cpu_us, gpu_ticks, ticks_per_second);
+}
+
+void plp_gpu_frame(uint64_t frame_index)
+{
+  plp_lock_acquire(&g.lock);
+  g.gpu_frame = frame_index;
+  plp_lock_release(&g.lock);
+}
+
+/* GPU ticks to the SDK clock with a calibration point, without overflowing for hours of ticks. */
+static uint64_t plp_gpu_to_us(const plp_gpu_calibration* c, uint64_t ticks)
+{
+  const uint64_t f = c->ticks_per_second;
+  if (ticks >= c->gpu_ticks)
+  {
+    const uint64_t d = ticks - c->gpu_ticks;
+    return c->cpu_us + d / f * 1000000u + d % f * 1000000u / f;
+  }
+  else
+  {
+    const uint64_t d = c->gpu_ticks - ticks;
+    const uint64_t us = d / f * 1000000u + d % f * 1000000u / f;
+    return us < c->cpu_us ? c->cpu_us - us : 0;
+  }
+}
+
+void plp_gpu_pass_id(plp_gpu_queue queue, uint32_t name_id, uint64_t begin_ticks, uint64_t end_ticks, uint32_t flags)
+{
+  const plp_gpu_calibration* c;
+  plp_gpu_record r;
+
+  plp_lock_acquire(&g.lock);
+
+  if (!g.running || (unsigned)queue >= PLP_GPU_QUEUES)
+  {
+    plp_lock_release(&g.lock);
+    return;
+  }
+
+  c = g.gpu_calibration[queue].valid ? &g.gpu_calibration[queue] : &g.gpu_calibration[PLP_GPU_QUEUES];
+  if (!c->valid || g.gpu_record_count >= PLP_MAX_GPU_RECORDS)
+  {
+    ++g.stats.gpu_passes_dropped;
+    g.gpu_last_valid = 0;
+    plp_lock_release(&g.lock);
+    return;
+  }
+
+  memset(&r, 0, sizeof(r));
+  r.name_id = name_id;
+  r.queue = (uint8_t)queue;
+  r.flags = (uint8_t)flags;
+  r.begin_us = plp_gpu_to_us(c, begin_ticks);
+  r.end_us = end_ticks > begin_ticks ? plp_gpu_to_us(c, end_ticks) : r.begin_us;
+  r.frame_index = g.gpu_frame != 0 ? g.gpu_frame : plp_frame_at(r.begin_us);
+
+  if (r.frame_index == 0)
+  {
+    ++g.stats.gpu_passes_dropped;
+    g.gpu_last_valid = 0;
+    plp_lock_release(&g.lock);
+    return;
+  }
+
+  if (g.gpu_record_count == g.gpu_record_capacity)
+  {
+    const size_t capacity = g.gpu_record_capacity ? g.gpu_record_capacity * 2 : 256;
+    plp_gpu_record* grown = (plp_gpu_record*)realloc(g.gpu_records, capacity * sizeof(plp_gpu_record));
+    if (!grown)
+    {
+      ++g.stats.gpu_passes_dropped;
+      g.gpu_last_valid = 0;
+      plp_lock_release(&g.lock);
+      return;
+    }
+    g.gpu_records = grown;
+    g.gpu_record_capacity = capacity;
+  }
+
+  g.gpu_records[g.gpu_record_count++] = r;
+  g.gpu_last_valid = 1;
+
+  plp_lock_release(&g.lock);
+}
+
+void plp_gpu_pass(plp_gpu_queue queue, const char* name, uint64_t begin_ticks, uint64_t end_ticks, uint32_t flags)
+{
+  plp_gpu_pass_id(queue, plp_string(name), begin_ticks, end_ticks, flags);
+}
+
+void plp_gpu_pass_counts(uint32_t draws, uint32_t dispatches, uint32_t barriers)
+{
+  plp_lock_acquire(&g.lock);
+  if (g.gpu_last_valid && g.gpu_record_count > 0)
+  {
+    plp_gpu_record* r = &g.gpu_records[g.gpu_record_count - 1];
+    r->draws = draws;
+    r->dispatches = dispatches;
+    r->barriers = barriers;
+  }
+  plp_lock_release(&g.lock);
+}
+
+/* ---- memory ---- */
+
+/* Adds 'delta' bytes to category 'index' + 1 and its parents, raising their peaks. mem.lock held. */
+static void plp_add_bytes_locked(uint32_t category, int64_t delta)
+{
+  mem.categories[category - 1].own_bytes += delta;
+  while (category != 0)
+  {
+    plp_memory_category_state* c = &mem.categories[category - 1];
+    c->bytes += delta;
+    if (c->bytes > c->peak_bytes)
+      c->peak_bytes = c->bytes;
+    category = c->parent;
+  }
+}
+
+/* Index + 1 of the category named 'name_id', created under 'parent' (index + 1, 0 = top level) when it is new. 0 when
+   the table is full. mem.lock held. */
+static uint32_t plp_find_category_locked(uint32_t name_id, uint32_t parent)
+{
+  uint32_t i;
+
+  for (i = 0; i < mem.count; ++i)
+  {
+    if (mem.categories[i].name_id == name_id)
+      return i + 1;
+  }
+
+  if (mem.count == PLP_MAX_MEMORY_CATEGORIES)
+    return 0;
+
+  memset(&mem.categories[mem.count], 0, sizeof(plp_memory_category_state));
+  mem.categories[mem.count].name_id = name_id;
+  mem.categories[mem.count].parent = parent;
+  return ++mem.count;
+}
+
+uint32_t plp_memory_category(const char* name, const char* parent)
+{
+  uint32_t name_id;
+  uint32_t parent_id;
+  uint32_t category = 0;
+
+  plp_lock_acquire(&g.lock);
+  name_id = plp_intern_locked(name);
+  parent_id = parent ? plp_intern_locked(parent) : 0;
+  plp_lock_release(&g.lock);
+
+  if (name_id == 0)
+    return 0;
+
+  plp_lock_acquire(&mem.lock);
+  {
+    const uint32_t parent_index = parent_id ? plp_find_category_locked(parent_id, 0) : 0;
+    if (parent_id == 0 || parent_index != 0)
+      category = plp_find_category_locked(name_id, parent_index);
+  }
+  plp_lock_release(&mem.lock);
+  return category;
+}
+
+void plp_memory(const char* category, uint64_t bytes)
+{
+  uint32_t name_id;
+
+  plp_lock_acquire(&g.lock);
+  name_id = plp_intern_locked(category);
+  plp_lock_release(&g.lock);
+
+  if (name_id == 0)
+    return;
+
+  plp_lock_acquire(&mem.lock);
+  {
+    const uint32_t index = plp_find_category_locked(name_id, 0);
+    if (index != 0)
+      plp_add_bytes_locked(index, (int64_t)bytes - mem.categories[index - 1].own_bytes);
+  }
+  plp_lock_release(&mem.lock);
+}
+
+void plp_memory_alloc(uint32_t category, uint64_t bytes)
+{
+  plp_lock_acquire(&mem.lock);
+  if (category != 0 && category <= mem.count)
+  {
+    plp_memory_category_state* c = &mem.categories[category - 1];
+    plp_add_bytes_locked(category, (int64_t)bytes);
+    ++c->own_allocations;
+    ++c->allocs;
+  }
+  plp_lock_release(&mem.lock);
+}
+
+void plp_memory_free(uint32_t category, uint64_t bytes)
+{
+  plp_lock_acquire(&mem.lock);
+  if (category != 0 && category <= mem.count)
+  {
+    plp_memory_category_state* c = &mem.categories[category - 1];
+    plp_add_bytes_locked(category, -(int64_t)bytes);
+    --c->own_allocations;
+    ++c->frees;
+  }
+  plp_lock_release(&mem.lock);
+}
+
+void plp_gpu_memory(const char* category, uint64_t bytes)
+{
+  uint32_t name_id;
+  uint32_t i;
+
+  plp_lock_acquire(&g.lock);
+  name_id = plp_intern_locked(category);
+  plp_lock_release(&g.lock);
+
+  if (name_id == 0)
+    return;
+
+  plp_lock_acquire(&mem.lock);
+  for (i = 0; i < mem.gpu_count && mem.gpu[i].name_id != name_id; ++i)
+  {
+  }
+  if (i < mem.gpu_count || mem.gpu_count < PLP_MAX_MEMORY_CATEGORIES)
+  {
+    if (i == mem.gpu_count)
+      mem.gpu[mem.gpu_count++].name_id = name_id;
+    mem.gpu[i].bytes = bytes;
+  }
+  plp_lock_release(&mem.lock);
 }
 
 int plp_is_connected(void)

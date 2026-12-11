@@ -42,6 +42,76 @@ namespace
     0x08, 0x02, 0x00, 0x00, 0x0B, 0x00, 0x00, 0x00,
     0x01, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F};
 
+  // Gpu { frameIndex 2, gpuIndex 0, [ {name 1, occurrence 0, Graphics, begin 100, duration 500, cpuRecord 0, draws 3,
+  //       dispatches 0, barriers 2}, {name 2, occurrence 0, Compute, begin 200, duration 300, dispatches 4, barriers 1} ] }
+  const std::vector<std::uint8_t> GoldenGpu = {
+    0x07, 0x02, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x02,
+    0x01, 0x00, 0x00, 0x64, 0xF4, 0x03, 0x00, 0x03, 0x00, 0x02, 0x00,
+    0x02, 0x00, 0x01, 0xC8, 0x01, 0xAC, 0x02, 0x00, 0x00, 0x04, 0x01, 0x00};
+
+  // Memory { timeUs 5000, frameIndex 2, generation 0,
+  //          allocators [ {name 3, parent name 0, live 1000, peak 1500, allocs 10, frees 4, live allocations 6, id 1, parent 0},
+  //                       {name 4, parent name 3, live 300, peak 300, allocs 2, frees 0, live allocations 2, id 2, parent 1} ],
+  //          gpu [ {category 5, 65536 bytes} ] }
+  const std::vector<std::uint8_t> GoldenMemory = {
+    0x09, 0x02, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00,
+    0x88, 0x27, 0x02, 0x00, 0x02,
+    0x03, 0x00, 0xE8, 0x07, 0xDC, 0x0B, 0x0A, 0x04, 0x06, 0x01, 0x00,
+    0x04, 0x03, 0xAC, 0x02, 0xAC, 0x02, 0x02, 0x00, 0x02, 0x02, 0x01,
+    0x01, 0x05, 0x80, 0x80, 0x04};
+
+  // Hitch { frameIndex 2, frameMs 40, culprits [ {6, 30 ms, median 2 ms}, none, none ], stallStackId 0 }
+  const std::vector<std::uint8_t> GoldenHitch = {
+    0x0B, 0x02, 0x00, 0x00, 0x21, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x00, 0x20, 0x42,
+    0x06, 0x00, 0x00, 0xF0, 0x41, 0x00, 0x00, 0x00, 0x40,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00};
+
+  GpuPacket MakeGoldenGpu()
+  {
+    GpuPacket p;
+    p.frameIndex = 2;
+    GpuPass a;
+    a.nameId = 1;
+    a.queue = GpuQueue::Graphics;
+    a.beginDeltaUs = 100;
+    a.durationUs = 500;
+    a.draws = 3;
+    a.barriers = 2;
+    GpuPass b;
+    b.nameId = 2;
+    b.queue = GpuQueue::Compute;
+    b.beginDeltaUs = 200;
+    b.durationUs = 300;
+    b.dispatches = 4;
+    b.barriers = 1;
+    p.passes = {a, b};
+    return p;
+  }
+
+  MemoryPacket MakeGoldenMemory()
+  {
+    MemoryPacket p;
+    p.timeUs = 5000;
+    p.frameIndex = 2;
+    p.allocators.push_back({3, 0, 1000, 1500, 10, 4, 6, 1, 0});
+    p.allocators.push_back({4, 3, 300, 300, 2, 0, 2, 2, 1});
+    p.gpu.push_back({5, 65536});
+    return p;
+  }
+
+  Hitch MakeGoldenHitch()
+  {
+    Hitch h;
+    h.frameIndex = 2;
+    h.frameMs = 40.0f;
+    h.culprits[0] = {6, 30.0f, 2.0f};
+    return h;
+  }
+
   std::vector<std::uint8_t> Concat(std::initializer_list<const std::vector<std::uint8_t>*> parts)
   {
     std::vector<std::uint8_t> out;
@@ -417,4 +487,62 @@ TEST(UnknownPacketsAreSkipped)
   CHECK_EQ(result.consumed, stream.size());
   CHECK(sink.types == (std::vector<std::uint8_t>{0x30, 5}));
   CHECK(sink.unknownPayload == (std::vector<std::uint8_t>{0xAA, 0xBB, 0xCC}));
+}
+
+// The packets the SDK sends since 0.3.0: GPU passes, memory categories and hitches.
+TEST(GoldenVectorsGpuMemoryHitch)
+{
+  std::vector<std::uint8_t> bytes;
+  Writer w(bytes);
+
+  w.Write(MakeGoldenGpu());
+  CHECK(bytes == GoldenGpu);
+
+  bytes.clear();
+  w.Write(MakeGoldenMemory());
+  CHECK(bytes == GoldenMemory);
+
+  bytes.clear();
+  w.Write(MakeGoldenHitch());
+  CHECK(bytes == GoldenHitch);
+
+  const std::vector<std::uint8_t> stream = Concat({&GoldenHello, &GoldenFrame, &GoldenGpu, &GoldenMemory, &GoldenHitch});
+  Capture capture;
+  const DecodeResult result = Decode(stream, capture);
+  CHECK(result.Ok());
+  CHECK_EQ(result.consumed, stream.size());
+
+  const FrameRecord* f = capture.FindFrame(2);
+  CHECK(f != nullptr && f->gpu.size() == 1 && f->gpu[0].passes.size() == 2);
+  if (f && f->gpu.size() == 1 && f->gpu[0].passes.size() == 2)
+  {
+    const GpuPass& b = f->gpu[0].passes[1];
+    CHECK(b.queue == GpuQueue::Compute);
+    CHECK_EQ(b.beginDeltaUs, 200u);
+    CHECK_EQ(b.durationUs, 300u);
+    CHECK_EQ(b.dispatches, 4u);
+    CHECK_EQ(f->gpu[0].passes[0].draws, 3u);
+  }
+
+  CHECK_EQ(capture.GetMemory().size(), 1u);
+  if (!capture.GetMemory().empty())
+  {
+    const MemoryPacket& m = capture.GetMemory()[0];
+    CHECK_EQ(m.timeUs, 5000u);
+    CHECK_EQ(m.allocators.size(), 2u);
+    CHECK(m.allocators.size() == 2 && m.allocators[1].parentAllocatorId == 1 && m.allocators[1].parentNameId == 3);
+    CHECK(m.allocators.size() == 2 && m.allocators[0].peakBytes == 1500 && m.allocators[0].liveAllocations == 6);
+    CHECK(m.gpu.size() == 1 && m.gpu[0].bytes == 65536);
+  }
+
+  CHECK_EQ(capture.GetHitches().size(), 1u);
+  if (!capture.GetHitches().empty())
+  {
+    const Hitch& h = capture.GetHitches()[0];
+    CHECK_EQ(h.frameIndex, 2u);
+    CHECK_NEAR(h.frameMs, 40.0, 0);
+    CHECK_EQ(h.culprits[0].nameId, 6u);
+    CHECK_NEAR(h.culprits[0].medianMs, 2.0, 0);
+    CHECK_EQ(h.culprits[1].nameId, 0u);
+  }
 }
