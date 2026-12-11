@@ -765,10 +765,11 @@ TEST(SdkGpuPassesFromOwnTimer)
 
     if (i + 2 >= recorded.size())
     {
-      // its results never arrived; the last frame has the one pass placed by time
+      // its results never arrived; the last frame has the one pass placed by time. The capture is closed, so no frame
+      // is left waiting for GPU timing.
       CHECK(FindPass(*capture, *f, "Shadows") == nullptr);
       CHECK_EQ(f->gpu.empty(), recorded[i].frame != current);
-      CHECK_EQ((f->frame.flags & FrameFlags::GpuPending) != 0, recorded[i].frame != current);
+      CHECK((f->frame.flags & FrameFlags::GpuPending) == 0);
       continue;
     }
 

@@ -120,6 +120,7 @@ enum
   PLP_MAX_DEPTH = 255,
   PLP_PORT_ATTEMPTS = 10,
   PLP_FRAME_RING = 256,          /* frames remembered for GPU passes that arrive late; older passes are dropped */
+  PLP_GPU_SETTLE_FRAMES = 32,    /* a frame this far behind one with GPU results gets none: it stops waiting */
   PLP_MAX_GPU_RECORDS = 65536,   /* GPU passes waiting for their frame */
   PLP_GPU_QUEUES = 3
 };
@@ -492,6 +493,8 @@ static struct
   int gpu_last_valid;       /* gpu_records[gpu_record_count - 1] is the pass reported last */
   plp_sent_frame sent_frames[PLP_FRAME_RING];
   uint64_t last_sent_frame; /* index of the newest frame sent */
+  uint64_t gpu_newest_frame; /* the newest frame with GPU results */
+  int gpu_settle_all;        /* at shutdown: no frame waits for GPU timing any more */
 
   /* hitches: per string id, the usual self time of a main thread scope in one frame */
   struct plp_usual_time* usual;
@@ -1220,6 +1223,33 @@ static uint64_t plp_busy_us(const plp_gpu_record* records, size_t count)
   return busy + (end - begin);
 }
 
+/* Frames with no GPU work (start-up, a loading screen) get no results: once a much newer frame has its results, or
+   at shutdown, they are sent again without GpuPending so the viewer stops waiting for them. */
+static void plp_settle_gpu(plp_buffer* b, plp_buffer* live)
+{
+  uint64_t index;
+  uint64_t upto;
+
+  if (g.gpu_settle_all)
+    upto = g.last_sent_frame;
+  else if (g.gpu_newest_frame > PLP_GPU_SETTLE_FRAMES)
+    upto = g.gpu_newest_frame - PLP_GPU_SETTLE_FRAMES;
+  else
+    return;
+
+  for (index = g.last_sent_frame; index > 0 && index + PLP_FRAME_RING > g.last_sent_frame; --index)
+  {
+    plp_sent_frame* f = &g.sent_frames[index % PLP_FRAME_RING];
+    if (index > upto || f->index != index || !(f->flags & PPRF_FRAME_GPU_PENDING))
+      continue;
+    f->flags = (uint16_t)(f->flags & ~PPRF_FRAME_GPU_PENDING);
+    f->live_flags = (uint16_t)(f->live_flags & ~PPRF_FRAME_GPU_PENDING);
+    plp_write_frame_packet(b, f->index, f->begin_us, f->end_us, f->gpu_us, f->flags);
+    if (live)
+      plp_write_frame_packet(live, f->index, f->begin_us, f->end_us, f->gpu_us, f->live_flags);
+  }
+}
+
 /* Sends the GPU passes of every frame sent so far, and those frames again with their GPU time. */
 static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter* filter)
 {
@@ -1228,7 +1258,10 @@ static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter
   size_t ready = 0;
 
   if (g.gpu_record_count == 0)
+  {
+    plp_settle_gpu(b, live);
     return;
+  }
 
   /* the passes of frames not sent yet stay; the rest go out, grouped by frame */
   qsort(g.gpu_records, g.gpu_record_count, sizeof(plp_gpu_record), plp_compare_gpu_records);
@@ -1306,6 +1339,9 @@ static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter
       g.stats.gpu_passes_sent += n;
     }
 
+    if (frame_index > g.gpu_newest_frame)
+      g.gpu_newest_frame = frame_index;
+
     /* the frame again, with its GPU time; passes of one frame that arrive in several batches add up */
     f->gpu_us += plp_busy_us(&g.gpu_records[first], n);
     f->flags = (uint16_t)(f->flags & ~PPRF_FRAME_GPU_PENDING);
@@ -1319,6 +1355,7 @@ static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter
     g.gpu_records[kept++] = g.gpu_records[i];
   g.gpu_record_count = kept;
   g.gpu_last_valid = 0;
+  plp_settle_gpu(b, live);
 }
 
 /* ---- frames (g.lock held) ---- */
@@ -1909,6 +1946,8 @@ int plp_init(const plp_config* config)
   g.gpu_record_count = 0;
   g.gpu_last_valid = 0;
   g.last_sent_frame = 0;
+  g.gpu_newest_frame = 0;
+  g.gpu_settle_all = 0;
 
   /* strings and threads outlive a shutdown, so cached string ids stay valid; a new session sends them again */
   g.strings_sent = 0;
@@ -1991,6 +2030,7 @@ void plp_shutdown(void)
   last.counters = g.counters;
   last.counter_count = g.counter_count;
   last.memory = plp_take_memory_snapshot(&g.last_memory, last.end_us);
+  g.gpu_settle_all = 1; /* the capture closes: results that have not arrived never will */
   plp_flush_locked(&last, 0, 0, 0);
 
   /* passes for frames that never closed cannot be placed */
