@@ -1153,6 +1153,8 @@ int plp_init(const plp_config* config)
 
 void plp_shutdown(void)
 {
+  /* the last frame ends now: joining the server thread below takes tens of milliseconds and is not frame time */
+  const uint64_t end_us = plp_now_us();
   plp_frame_info last;
 
   plp_stop_server();
@@ -1175,7 +1177,7 @@ void plp_shutdown(void)
 
   last.index = g.frame_index;
   last.begin_us = g.frame_begin_us;
-  last.end_us = plp_now_us();
+  last.end_us = end_us > last.begin_us ? end_us : last.begin_us;
   last.counters = g.counters;
   last.counter_count = g.counter_count;
   plp_flush_locked(&last, 0, 0, 0);

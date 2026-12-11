@@ -229,6 +229,46 @@ TEST(SdkStraddlingScopes)
   std::filesystem::remove(path);
 }
 
+// The last frame ends when plp_shutdown is called. Stopping the live server (a thread join) used to be counted in it,
+// which made the last frame of every capture look like a hitch.
+TEST(SdkLastFrameEndsAtShutdown)
+{
+  const std::filesystem::path path = TempCapture("plasma_profiler_last_frame_test.plprof");
+  std::filesystem::remove(path);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 18096; // the server must run: its shutdown is what used to stretch the frame
+  const std::string pathString = path.string();
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  for (int i = 0; i < 10; ++i)
+    ProfileFrame(i);
+  plp_shutdown();
+
+  const std::optional<Capture> capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (!capture || capture->GetFrames().empty())
+    return;
+
+  // the last frame holds the "Frame" scope of the last ProfileFrame and almost nothing else
+  const FrameRecord& last = capture->GetFrames().back();
+  std::uint64_t topLevelUs = 0;
+  for (const ScopesPacket& p : last.threadScopes)
+  {
+    for (const Scope& s : p.scopes)
+      topLevelUs += s.depth == 0 ? s.durationUs : 0;
+  }
+
+  CHECK(topLevelUs > 0);
+  CHECK(last.frame.cpuUs >= topLevelUs);
+  CHECK(last.frame.cpuUs - topLevelUs < 1000);
+  std::printf("  last frame %u us, its top-level scopes %llu us\n", last.frame.cpuUs, static_cast<unsigned long long>(topLevelUs));
+
+  std::filesystem::remove(path);
+}
+
 TEST(SdkStreamsLiveOverTcp)
 {
   const std::uint16_t port = 18086;
