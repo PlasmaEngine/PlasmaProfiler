@@ -28,6 +28,12 @@ plasmabuild build PlasmaProfilerViewer
 Binaries/Windows_Development/CaptureTest.exe
 ```
 
+To build and check everything in one go, run `Tools/verify.ps1`. It builds every target, runs `CaptureTest`, runs `SdkSample` and every `plasmaprof` command on its capture, takes a viewer snapshot of every page, checks that Stop capture stops a live application from sending, and compiles the SDK at `-std=c99 -Wall -Wextra -pedantic -Werror` with gcc and clang under WSL when it is installed. It ends with one pass/fail summary and exits with 1 when a step failed; logs and snapshots go to `Output/Verify`.
+
+```powershell
+powershell -NoProfile -File Tools/verify.ps1 [-PlasmaBuild <plasmabuild.exe>] [-SkipBuild] [-SkipLinux] [-Distro <wsl distribution>]
+```
+
 `CaptureTest` also reads captures from another PPRF producer, such as PlasmaEngine2, when `PPRF_EXTERNAL_CAPTURES` lists their paths (separated by `;`). Keep such captures out of the repository.
 
 ## Instrumenting an application
