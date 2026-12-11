@@ -630,3 +630,46 @@ TEST(SdkDetailGatesScopeDepth)
   CHECK(!job);
 }
 
+// A taken port is not fatal: the SDK binds one of the next nine and reports it.
+TEST(SdkFallsBackToTheNextPort)
+{
+  const std::uint16_t port = 18120;
+
+#if defined(_WIN32)
+  WSADATA wsa;
+  WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+
+  // another program holds the port
+  Socket blocker = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  sockaddr_in address = {};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(port);
+  address.sin_addr.s_addr = htonl(INADDR_ANY);
+  CHECK(bind(blocker, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+  CHECK(listen(blocker, 1) == 0);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = port;
+  CHECK_EQ(plp_init(&config), 0);
+
+  plp_stats stats;
+  plp_get_stats(&stats);
+  CHECK_EQ(stats.listen_port, port + 1);
+
+  const Socket s = ConnectToSdk(stats.listen_port, 300);
+  CHECK(s != InvalidSocket);
+  CHECK(plp_is_connected());
+  if (s != InvalidSocket)
+    CloseSocket(s);
+
+  plp_shutdown();
+  plp_get_stats(&stats);
+  CHECK_EQ(stats.listen_port, 0);
+
+  CloseSocket(blocker);
+#if defined(_WIN32)
+  WSACleanup();
+#endif
+}

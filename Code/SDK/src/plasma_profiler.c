@@ -106,7 +106,8 @@ enum
   PPRF_FRAME_STRADDLE = 1,
   PPRF_SCOPE_STRADDLE = 1,
 
-  PLP_MAX_DEPTH = 255
+  PLP_MAX_DEPTH = 255,
+  PLP_PORT_ATTEMPTS = 10
 };
 
 #define PPRF_FILE_MAGIC 0x46525050u
@@ -392,6 +393,7 @@ static struct
   int connected;
   int needs_handshake;
   plp_buffer outbox;
+  uint16_t port;      /* bound port, 0 without a server */
   uint64_t bytes_sent;
 
   /* the viewer's subscription; reset on every connect */
@@ -1100,10 +1102,12 @@ static void* plp_server_main(void* unused)
 #endif
 }
 
+/* Opens a listening socket on the first free port of 'port' to 'port' + 9 and starts the server thread. */
 static int plp_start_server(uint16_t port)
 {
   struct sockaddr_in address;
   int on = 1;
+  int attempt;
 
 #if defined(_WIN32)
   WSADATA wsa;
@@ -1111,25 +1115,42 @@ static int plp_start_server(uint16_t port)
     return 0;
 #endif
 
-  net.listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (net.listener == PLP_INVALID_SOCKET)
-    return 0;
+  for (attempt = 0; attempt < PLP_PORT_ATTEMPTS && (uint32_t)port + (uint32_t)attempt <= 0xFFFFu; ++attempt)
+  {
+    const uint16_t candidate = (uint16_t)(port + attempt);
 
+    net.listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (net.listener == PLP_INVALID_SOCKET)
+      break;
+
+    /* SO_REUSEADDR lets a restarted app bind past TIME_WAIT; on Windows it would let two apps share a port, so it is
+       left off there (an exclusive bind is the default) */
 #if !defined(_WIN32)
-  setsockopt(net.listener, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
+    setsockopt(net.listener, SOL_SOCKET, SO_REUSEADDR, (const char*)&on, sizeof(on));
 #else
-  (void)on;
+    (void)on;
 #endif
 
-  memset(&address, 0, sizeof(address));
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_ANY);
-  address.sin_port = htons(port);
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons(candidate);
 
-  if (bind(net.listener, (struct sockaddr*)&address, sizeof(address)) != 0 || listen(net.listener, 1) != 0)
-  {
+    if (bind(net.listener, (struct sockaddr*)&address, sizeof(address)) == 0 && listen(net.listener, 1) == 0)
+    {
+      net.port = candidate;
+      break;
+    }
+
     plp_close_socket(net.listener);
     net.listener = PLP_INVALID_SOCKET;
+  }
+
+  if (net.listener == PLP_INVALID_SOCKET)
+  {
+#if defined(_WIN32)
+    WSACleanup();
+#endif
     return 0;
   }
 
@@ -1172,6 +1193,7 @@ static void plp_stop_server(void)
   plp_disconnect();
   plp_close_socket(net.listener);
   net.listener = PLP_INVALID_SOCKET;
+  net.port = 0;
 
   free(net.outbox.data);
   net.outbox.data = NULL;
@@ -1537,6 +1559,7 @@ void plp_get_stats(plp_stats* out_stats)
 
   plp_lock_acquire(&net.lock);
   out_stats->bytes_sent = net.bytes_sent;
+  out_stats->listen_port = net.port;
   plp_lock_release(&net.lock);
 
   plp_lock_release(&g.lock);

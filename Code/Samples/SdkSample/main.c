@@ -50,6 +50,7 @@ static void RenderGame(void)
 int main(int argc, char** argv)
 {
   plp_config config;
+  plp_stats stats;
   const double seconds = argc > 1 ? atof(argv[1]) : 5.0;
   const clock_t end = clock() + (clock_t)(seconds * CLOCKS_PER_SEC);
   int frame = 0;
@@ -60,11 +61,13 @@ int main(int argc, char** argv)
 
   if (plp_init(&config) != 0)
   {
-    fprintf(stderr, "plp_init failed (is port %d in use?)\n", PLP_DEFAULT_PORT);
+    fprintf(stderr, "plp_init failed (are ports %d to %d all in use?)\n", PLP_DEFAULT_PORT, PLP_DEFAULT_PORT + 9);
     return 1;
   }
 
-  printf("Profiling for %.1f s; connect a viewer to port %d\n", seconds, PLP_DEFAULT_PORT);
+  /* the port can be one of the next nine when the default one is taken, for example by a second instance */
+  plp_get_stats(&stats);
+  printf("Profiling for %.1f s; connect a viewer to port %u\n", seconds, (unsigned)stats.listen_port);
   PLP_MARKER(PLP_MARKER_SCENE, "Sample started");
 
   while (clock() < end)
