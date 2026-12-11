@@ -644,7 +644,8 @@ namespace ppv
     DrawOverlays(client);
 
     // A live session keeps drawing while frames arrive; the network thread wakes the loop as well.
-    if (bLive && m_Session->capturing && m_Session->State() != LiveState::Failed)
+    // The session can be closed while this frame draws (the Close button, Ctrl+W or "Back to start"), so check it again.
+    if (m_Session && m_Session->IsLive() && m_Session->capturing && m_Session->State() != LiveState::Failed)
       ref_ui.RequestRedraw(0.25f);
   }
 
