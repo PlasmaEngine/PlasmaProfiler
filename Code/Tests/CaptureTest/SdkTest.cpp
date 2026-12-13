@@ -827,10 +827,15 @@ TEST(SdkMemoryCategories)
   CHECK(renderer != 0 && textures != 0 && meshes != 0 && textures != meshes);
   CHECK_EQ(plp_memory_category("Test Textures", "Test Renderer"), textures);
 
+  const std::uint32_t pool = plp_memory_category("Test Pool", "Test Renderer");
+  CHECK(pool != 0);
+
   const int frames = 10;
   for (int i = 0; i < frames; ++i)
   {
     PLP_FRAME();
+    // an allocator with statistics of its own: 100 bytes more per frame, and a peak of 5000 it reached between frames
+    plp_memory_stats(pool, 100u * (i + 1), 5000, 3u * (i + 1), 2u * (i + 1));
     plp_memory_alloc(textures, 1024);
     if (i == 0)
       plp_memory_alloc(meshes, 8192);
@@ -869,9 +874,17 @@ TEST(SdkMemoryCategories)
   const AllocatorSample* t = find("Test Textures");
   const AllocatorSample* me = find("Test Meshes");
   const AllocatorSample* audio = find("Test Audio");
-  CHECK(r && t && me && audio);
-  if (!r || !t || !me || !audio)
+  const AllocatorSample* po = find("Test Pool");
+  CHECK(r && t && me && audio && po);
+  if (!r || !t || !me || !audio || !po)
     return;
+
+  CHECK_EQ(po->liveBytes, 1000u);
+  CHECK_EQ(po->peakBytes, 5000u);
+  CHECK_EQ(po->allocs, 30u);
+  CHECK_EQ(po->frees, 20u);
+  CHECK_EQ(po->liveAllocations, 10u);
+  CHECK_EQ(po->parentAllocatorId, r->allocatorId);
 
   CHECK_EQ(t->liveBytes, 10u * 1024u);
   CHECK_EQ(t->allocs, 10u);
@@ -881,8 +894,8 @@ TEST(SdkMemoryCategories)
   CHECK_EQ(me->liveBytes, 0u);
   CHECK_EQ(me->frees, 1u);
   CHECK_EQ(me->peakBytes, 8192u);
-  CHECK_EQ(r->liveBytes, 10u * 1024u); // the children's bytes
-  CHECK_EQ(r->peakBytes, 6u * 1024u + 8192u); // in the frame the meshes were freed, just before: peaks are exact
+  CHECK_EQ(r->liveBytes, 10u * 1024u + 1000u); // the children's bytes
+  CHECK_EQ(r->peakBytes, 6u * 1024u + 8192u + 600u); // in the frame the meshes were freed, just before: peaks are exact
   CHECK_EQ(r->parentAllocatorId, 0u);
   CHECK_EQ(audio->liveBytes, 4096u * 10u);
   CHECK(m.gpu.size() == 1 && capture->GetString(m.gpu[0].categoryId) == "Test Render targets" && m.gpu[0].bytes == (8u << 20));

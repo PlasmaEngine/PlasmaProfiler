@@ -102,6 +102,8 @@ PLP_MEMORY("Audio", audioBytes);   // or set a category's total directly
 PLP_GPU_MEMORY("Textures", textureBytes);
 ```
 
+An engine whose allocators keep their own statistics reports them once per frame instead of hooking every allocation: `plp_memory_stats(category, bytes, peak_bytes, allocs, frees)`.
+
 The SDK sends one memory sample per frame, with what each category and its children hold, their peaks and their allocation counts. A live viewer receives it at the Full detail level; the capture file always has it.
 
 ### Hitches

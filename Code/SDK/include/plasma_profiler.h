@@ -183,6 +183,12 @@ void plp_memory(const char* category, uint64_t bytes);
 void plp_memory_alloc(uint32_t category, uint64_t bytes);
 void plp_memory_free(uint32_t category, uint64_t bytes);
 
+/* For engines whose allocators keep their own statistics: sets what category 'category' (from plp_memory_category)
+   holds itself, children excluded: 'bytes' now, the most it ever held ('peak_bytes', 0 = unknown) and its allocation
+   and free counts since it was created. Call it once per frame per category instead of the allocator hooks; subtree
+   sums work as with the hooks. */
+void plp_memory_stats(uint32_t category, uint64_t bytes, uint64_t peak_bytes, uint64_t allocs, uint64_t frees);
+
 /* Sets the bytes of a GPU memory category, e.g. "Textures" or "Render targets". */
 void plp_gpu_memory(const char* category, uint64_t bytes);
 
