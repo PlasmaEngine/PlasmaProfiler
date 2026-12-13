@@ -2480,6 +2480,25 @@ void plp_memory_free(uint32_t category, uint64_t bytes)
   plp_lock_release(&mem.lock);
 }
 
+void plp_memory_stats(uint32_t category, uint64_t bytes, uint64_t peak_bytes, uint64_t allocs, uint64_t frees)
+{
+  plp_lock_acquire(&mem.lock);
+  if (category != 0 && category <= mem.count)
+  {
+    plp_memory_category_state* c = &mem.categories[category - 1];
+    plp_add_bytes_locked(category, (int64_t)bytes - c->own_bytes);
+    /* the category's own peak is a lower bound of its subtree's peak, which is otherwise only sampled at these calls */
+    if (peak_bytes > (uint64_t)INT64_MAX)
+      peak_bytes = (uint64_t)INT64_MAX;
+    if ((int64_t)peak_bytes > c->peak_bytes)
+      c->peak_bytes = (int64_t)peak_bytes;
+    c->allocs = allocs;
+    c->frees = frees;
+    c->own_allocations = allocs >= frees ? (int64_t)(allocs - frees) : 0;
+  }
+  plp_lock_release(&mem.lock);
+}
+
 void plp_gpu_memory(const char* category, uint64_t bytes)
 {
   uint32_t name_id;
