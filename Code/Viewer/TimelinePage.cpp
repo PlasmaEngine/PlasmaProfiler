@@ -130,7 +130,6 @@ namespace ppv
       return &lanes.back();
     };
 
-    bool gpuQueues[3] = {};
     for (std::size_t slot = vFirst; slot < vEnd; ++slot)
     {
       for (const pprf::ScopesPacket& p : frames[slot].threadScopes)
@@ -141,23 +140,89 @@ namespace ppv
         for (const pprf::Scope& sc : p.scopes)
           lane->rows = std::max(lane->rows, std::min<int>(sc.depth, kMaxDepth - 1) + 1);
       }
-      for (const pprf::GpuPacket& p : frames[slot].gpu)
-      {
-        for (const pprf::GpuPass& pass : p.passes)
-          gpuQueues[static_cast<int>(pass.queue) % 3] = true;
-      }
     }
     PLUI_IGNORE_UNUSED(threadLanes);
+
+    // GPU passes carry no depth, so they nest by time on each queue: a pass inside another one's span sits a row below
+    // it (RENDER FRAME, then a view, then its passes). A pass belongs to the frame that recorded it (plp_gpu_frame) but
+    // runs a few frames later on the GPU, so passes in the window can come from frames that start before it.
+    struct GpuBlock
+    {
+      std::size_t slot = 0;
+      const pprf::GpuPass* pass = nullptr;
+      std::uint32_t index = 0;
+      int queue = 0;
+      double begin = 0;
+      double end = 0;
+      int depth = 0;
+    };
+    constexpr std::size_t kGpuLagFrames = 16;
+    const std::size_t gpuFirst = vFirst > kGpuLagFrames ? vFirst - kGpuLagFrames : 0;
+    std::vector<GpuBlock> gpuBlocks;
+    for (std::size_t slot = gpuFirst; slot < vEnd; ++slot)
+    {
+      const double frameBegin = static_cast<double>(frames[slot].frame.beginUs) - baseUs;
+      for (const pprf::GpuPacket& p : frames[slot].gpu)
+      {
+        for (std::size_t i = 0; i < p.passes.size(); ++i)
+        {
+          const pprf::GpuPass& pass = p.passes[i];
+          if ((pass.flags & pprf::GpuPassFlags::NoGpuTiming) != 0)
+            continue;
+          GpuBlock block;
+          block.slot = slot;
+          block.pass = &pass;
+          block.index = static_cast<std::uint32_t>(i);
+          block.queue = static_cast<int>(pass.queue) % 3;
+          block.begin = frameBegin + pass.beginDeltaUs;
+          block.end = block.begin + pass.durationUs;
+          gpuBlocks.push_back(block);
+        }
+      }
+    }
+    // parents first: earlier begin, then the longer pass
+    std::stable_sort(gpuBlocks.begin(), gpuBlocks.end(), [](const GpuBlock& a, const GpuBlock& b)
+      {
+        if (a.queue != b.queue)
+          return a.queue < b.queue;
+        if (a.begin != b.begin)
+          return a.begin < b.begin;
+        return a.end > b.end;
+      });
+
+    int gpuRows[3] = {};
+    {
+      // the times are whole microseconds, so a child may end up to 1 µs after its parent
+      constexpr double kNestSlackUs = 1.0;
+      std::vector<double> openEnds;
+      int queue = -1;
+      for (GpuBlock& block : gpuBlocks)
+      {
+        if (block.queue != queue)
+        {
+          queue = block.queue;
+          openEnds.clear();
+        }
+        while (!openEnds.empty() && !(block.begin < openEnds.back() && block.end <= openEnds.back() + kNestSlackUs))
+          openEnds.pop_back();
+        block.depth = static_cast<int>(openEnds.size());
+        openEnds.push_back(block.end);
+
+        if (block.end >= m_fTlStartUs && block.begin <= m_fTlStartUs + m_fTlSpanUs)
+          gpuRows[block.queue] = std::max(gpuRows[block.queue], std::min(block.depth, kMaxDepth - 1) + 1);
+      }
+    }
+
     for (int q = 0; q < 3; ++q)
     {
-      if (!gpuQueues[q])
+      if (gpuRows[q] == 0)
         continue;
       Lane lane;
       lane.gpu = true;
       lane.queue = static_cast<pprf::GpuQueue>(q);
       lane.threadId = 0xFFFF0000ull + static_cast<std::uint64_t>(q);
       lane.label = std::string("GPU ") + pprf::ToString(lane.queue);
-      lane.rows = 1;
+      lane.rows = gpuRows[q];
       lane.folded = m_TlFolded.count(lane.threadId) != 0;
       lanes.push_back(lane);
     }
@@ -344,55 +409,53 @@ namespace ppv
       }
     }
 
-    // A GPU pass belongs to the frame that recorded it (plp_gpu_frame), but it runs a few frames later on the GPU, so
-    // passes in the window can come from frames that start before it.
-    constexpr std::size_t kGpuLagFrames = 16;
-    const std::size_t gpuFirst = vFirst > kGpuLagFrames ? vFirst - kGpuLagFrames : 0;
-    for (std::size_t slot = gpuFirst; slot < vEnd; ++slot)
+    for (const GpuBlock& block : gpuBlocks)
     {
-      const pprf::FrameRecord& f = frames[slot];
-      const double frameBegin = static_cast<double>(f.frame.beginUs) - baseUs;
+      const pprf::GpuPass& pass = *block.pass;
+      if (lowDetail && block.depth > 1)
+        continue;
+      std::size_t laneIndex = 0;
+      while (laneIndex < lanes.size() && !(lanes[laneIndex].gpu && lanes[laneIndex].queue == pass.queue))
+        ++laneIndex;
+      if (laneIndex == lanes.size() || lanes[laneIndex].folded)
+        continue;
+      const Lane& lane = lanes[laneIndex];
 
-      for (const pprf::GpuPacket& p : f.gpu)
+      const float x0 = xOf(block.begin);
+      const float x1 = xOf(block.end);
+      if (x1 < area.x || x0 > area.x + area.width)
+        continue;
+
+      const float w = std::max(x1 - x0, 1.0f);
+      const int depth = std::min(block.depth, kMaxDepth - 1);
+      if (w < 1.5f)
       {
-        for (std::size_t i = 0; i < p.passes.size(); ++i)
-        {
-          const pprf::GpuPass& pass = p.passes[i];
-          if ((pass.flags & pprf::GpuPassFlags::ViewScope) != 0)
-            continue;
-          std::size_t laneIndex = 0;
-          while (laneIndex < lanes.size() && !(lanes[laneIndex].gpu && lanes[laneIndex].queue == pass.queue))
-            ++laneIndex;
-          if (laneIndex == lanes.size() || lanes[laneIndex].folded)
-            continue;
-          const Lane& lane = lanes[laneIndex];
-
-          const double begin = frameBegin + pass.beginDeltaUs;
-          const float x0 = xOf(begin);
-          const float x1 = xOf(begin + pass.durationUs);
-          if (x1 < area.x || x0 > area.x + area.width)
-            continue;
-          const plUiRect r(x0, area.y + lane.y + kLaneHeader - m_fTlScrollY, std::max(x1 - x0, 1.0f), kRowHeight);
-          const bool selectedName = pass.nameId == s.selName && s.selName != 0;
-          const bool selectedInstance = m_SelInstance.gpu && m_SelInstance.slot == slot && m_SelInstance.index == i && m_SelInstance.threadId == lane.threadId;
-          Color fill = selectedName && m_uiTlShade == 0 ? T.m_Accent : NameShade(pass.nameId);
-          const bool hovered = mouseInArea && mouse.x >= r.x && mouse.x < r.x + r.width && mouse.y >= r.y && mouse.y < r.y + r.height;
-          if (hovered)
-          {
-            hit.valid = true;
-            hit.slot = slot;
-            hit.packet = nullptr;
-            hit.pass = &pass;
-            hit.index = static_cast<std::uint32_t>(i);
-            hit.laneId = lane.threadId;
-            hit.beginUs = begin;
-            hit.durationUs = pass.durationUs;
-            if (!(selectedName && m_uiTlShade == 0))
-              fill = plUiTheme::Mix(fill, T.m_Text, 0.18f);
-          }
-          drawBlock(r, pass.nameId, fill, selectedName, selectedInstance, false);
-        }
+        // many tiny passes on the same pixel draw once
+        float& last = lastX[laneIndex * kMaxDepth + static_cast<std::size_t>(depth)];
+        if (std::floor(x0) == last)
+          continue;
+        last = std::floor(x0);
       }
+
+      const plUiRect r(x0, area.y + lane.y + kLaneHeader - m_fTlScrollY + static_cast<float>(depth) * kRowHeight, w, kRowHeight);
+      const bool selectedName = pass.nameId == s.selName && s.selName != 0;
+      const bool selectedInstance = m_SelInstance.gpu && m_SelInstance.slot == block.slot && m_SelInstance.index == block.index && m_SelInstance.threadId == lane.threadId;
+      Color fill = selectedName && m_uiTlShade == 0 ? T.m_Accent : NameShade(pass.nameId);
+      const bool hovered = mouseInArea && mouse.x >= r.x && mouse.x < r.x + r.width && mouse.y >= r.y && mouse.y < r.y + r.height;
+      if (hovered)
+      {
+        hit.valid = true;
+        hit.slot = block.slot;
+        hit.packet = nullptr;
+        hit.pass = &pass;
+        hit.index = block.index;
+        hit.laneId = lane.threadId;
+        hit.beginUs = block.begin;
+        hit.durationUs = pass.durationUs;
+        if (!(selectedName && m_uiTlShade == 0))
+          fill = plUiTheme::Mix(fill, T.m_Text, 0.18f);
+      }
+      drawBlock(r, pass.nameId, fill, selectedName, selectedInstance, false);
     }
 
     // lane headers on top of the blocks, so the names stay readable while panning
