@@ -342,6 +342,16 @@ namespace ppv
           drawBlock(r, sc.nameId, fill, selectedName, selectedInstance, straddle);
         }
       }
+    }
+
+    // A GPU pass belongs to the frame that recorded it (plp_gpu_frame), but it runs a few frames later on the GPU, so
+    // passes in the window can come from frames that start before it.
+    constexpr std::size_t kGpuLagFrames = 16;
+    const std::size_t gpuFirst = vFirst > kGpuLagFrames ? vFirst - kGpuLagFrames : 0;
+    for (std::size_t slot = gpuFirst; slot < vEnd; ++slot)
+    {
+      const pprf::FrameRecord& f = frames[slot];
+      const double frameBegin = static_cast<double>(f.frame.beginUs) - baseUs;
 
       for (const pprf::GpuPacket& p : f.gpu)
       {
