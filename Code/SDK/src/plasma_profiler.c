@@ -382,6 +382,27 @@ static struct
   plp_memory_value gpu[PLP_MAX_MEMORY_CATEGORIES];
 } mem = {.lock = PLP_LOCK_INIT};
 
+typedef struct { uint64_t key; uint32_t function, file, line; } plp_site_record;
+typedef struct { uint32_t depth; plp_site_record sites[16]; } plp_path_record;
+typedef struct {
+  uint32_t category, stack;
+  char name[97];
+  uint64_t bytes, count, acquired, released;
+} plp_group_record;
+typedef struct {
+  uint32_t category;
+  uint64_t backing, bytes, resource;
+  uint32_t fields[12];
+} plp_asset_record;
+typedef struct {
+  uint32_t epoch, dropped, period, stacks, groups, assets;
+  plp_path_record paths[128];
+  plp_group_record rows[256];
+  plp_asset_record gpu[256];
+} plp_detail_snapshot;
+static plp_detail_snapshot attribution;
+static uint32_t attribution_epoch = 1;
+
 /* One Memory packet's worth of the table, taken when a frame closes. */
 typedef struct plp_memory_snapshot
 {
@@ -400,6 +421,7 @@ typedef struct plp_memory_snapshot
   } allocators[PLP_MAX_MEMORY_CATEGORIES];
   uint32_t gpu_count;
   plp_memory_value gpu[PLP_MAX_MEMORY_CATEGORIES];
+  plp_detail_snapshot detail;
 } plp_memory_snapshot;
 
 typedef struct plp_frame_info
@@ -1088,6 +1110,9 @@ static const plp_memory_snapshot* plp_take_memory_snapshot(plp_memory_snapshot* 
 
   out->gpu_count = mem.gpu_count;
   memcpy(out->gpu, mem.gpu, mem.gpu_count * sizeof(plp_memory_value));
+  out->detail.epoch = 0;
+  if (attribution.epoch)
+    out->detail = attribution;
 
   plp_lock_release(&mem.lock);
   return out;
@@ -1095,7 +1120,8 @@ static const plp_memory_snapshot* plp_take_memory_snapshot(plp_memory_snapshot* 
 
 static void plp_encode_memory(plp_buffer* b, uint64_t frame_index, const plp_memory_snapshot* m)
 {
-  const size_t p = plp_begin_packet(b, PPRF_MEMORY, 0);
+  const plp_detail_snapshot* d = &m->detail;
+  const size_t p = plp_begin_packet(b, PPRF_MEMORY, d->epoch ? 0x4000 : 0);
   uint32_t i;
 
   plp_var(b, m->time_us);
@@ -1119,6 +1145,36 @@ static void plp_encode_memory(plp_buffer* b, uint64_t frame_index, const plp_mem
   {
     plp_var(b, m->gpu[i].name_id);
     plp_var(b, m->gpu[i].bytes);
+  }
+  if (d->epoch)
+  {
+    uint32_t j;
+    plp_u8(b, 1);
+    plp_var(b, d->epoch); plp_var(b, d->dropped); plp_var(b, d->period);
+    plp_var(b, d->stacks);
+    for (i = 0; i < d->stacks; ++i)
+    {
+      plp_var(b, d->paths[i].depth);
+      for (j = 0; j < d->paths[i].depth; ++j)
+      {
+        const plp_site_record* f = &d->paths[i].sites[j];
+        plp_var(b, f->key); plp_var(b, f->function); plp_var(b, f->file); plp_var(b, f->line);
+      }
+    }
+    plp_var(b, d->groups);
+    for (i = 0; i < d->groups; ++i)
+    {
+      const plp_group_record* a = &d->rows[i];
+      plp_var(b, a->category); plp_var(b, a->stack); plp_str(b, a->name);
+      plp_var(b, a->bytes); plp_var(b, a->count); plp_var(b, a->acquired); plp_var(b, a->released);
+    }
+    plp_var(b, d->assets);
+    for (i = 0; i < d->assets; ++i)
+    {
+      const plp_asset_record* a = &d->gpu[i];
+      plp_var(b, a->category); plp_var(b, a->backing); plp_var(b, a->bytes); plp_var(b, a->resource);
+      for (j = 0; j < 12; ++j) plp_var(b, a->fields[j]);
+    }
   }
   plp_end_packet(b, p);
 }
@@ -2393,6 +2449,226 @@ static void plp_add_bytes_locked(uint32_t category, int64_t delta)
   }
 }
 
+/* Included by the C SDK. Only descriptor registration interns global strings.
+   Hook storage is fixed, guarded by mem.lock, and never calls the application. */
+typedef struct { uint64_t id, bytes; uint32_t group; } plp_tracked;
+static plp_tracked tracked[4096];
+static PLP_THREAD_LOCAL int inside_tracking;
+
+static int plp_public_name(const char* s)
+{
+  unsigned i = 0;
+  if (!s || !*s) return 0;
+  while (i < 96 && s[i])
+  {
+    unsigned c = (unsigned char)s[i++];
+    if (c < 32 || c == 127 || c == '\\' ||
+        (c == ':' && s[i] != ':' && (i == 1 || s[i-2] != ':')) ||
+        (c == '/' && (i == 1 || !s[i] || s[i] == '/')) ||
+        (c == '.' && (i == 1 || s[i-2] == '/') && (s[i] == '.' || s[i] == '/' || !s[i]))) return 0;
+    if (c >= 128)
+    {
+      unsigned n = c < 224 ? 1 : c < 240 ? 2 : 3;
+      unsigned next = (unsigned char)s[i];
+      if (c < 194 || c > 244 || (c == 224 && next < 160) || (c == 237 && next >= 160) ||
+          (c == 240 && next < 144) || (c == 244 && next >= 144)) return 0;
+      while (n--) if (i >= 96 || ((unsigned char)s[i++] & 192) != 128) return 0;
+    }
+  }
+  return !s[i];
+}
+
+static uint32_t plp_public_id(const char* s)
+{
+  return plp_public_name(s) ? plp_string(s) : 0;
+}
+
+uint32_t plp_memory_stack(const plp_memory_site* sites, uint32_t depth)
+{
+  plp_path_record path = {0};
+  uint32_t i, j;
+  if (!sites || !depth || depth > 16) return 0;
+  path.depth = depth;
+  for (i = 0; i < depth; ++i)
+  {
+    if (!sites[i].key) return 0;
+    path.sites[i].key = sites[i].key;
+    if (plp_public_name(sites[i].function) && !strchr(sites[i].function, '/'))
+      path.sites[i].function = plp_string(sites[i].function);
+    if (plp_public_name(sites[i].file) && !strchr(sites[i].file, '/'))
+      path.sites[i].file = plp_string(sites[i].file);
+    path.sites[i].line = sites[i].line;
+  }
+  plp_lock_acquire(&mem.lock);
+  for (i = 0; i < attribution.stacks; ++i)
+  {
+    const plp_path_record* p = &attribution.paths[i];
+    if (p->depth != depth) continue;
+    for (j = 0; j < depth && p->sites[j].key == sites[j].key; ++j) {}
+    if (j == depth) break;
+  }
+  if (i == attribution.stacks && i < 128) attribution.paths[attribution.stacks++] = path;
+  plp_lock_release(&mem.lock);
+  return i < 128 ? i + 1 : 0;
+}
+
+int plp_memory_stack_period(uint32_t one_in)
+{
+  int ok;
+  plp_lock_acquire(&mem.lock);
+  ok = !attribution.groups && one_in > 0;
+  if (ok) attribution.period = one_in;
+  plp_lock_release(&mem.lock);
+  return ok;
+}
+
+static int plp_track_change(int op, uint32_t category, uint64_t id, uint64_t bytes, uint32_t stack, const char* name)
+{
+  uint32_t i, slot = 4096;
+  plp_group_record* row;
+  plp_tracked* item;
+  uint64_t old;
+  int ok = 0;
+  if (inside_tracking) return 0;
+  inside_tracking = 1;
+  plp_lock_acquire(&mem.lock);
+  attribution.epoch = attribution_epoch;
+  if (!id || bytes > INT64_MAX) goto done;
+  for (i = 0; i < 4096; ++i)
+  {
+    uint32_t k = ((uint32_t)(id ^ (id >> 32)) + i) & 4095;
+    if (tracked[k].id == id) { slot = k; break; }
+    if (!tracked[k].id && slot == 4096) slot = k;
+    if (!tracked[k].group) break;
+  }
+  if (slot == 4096) goto done;
+  item = &tracked[slot];
+  if (op == 0)
+  {
+    if (item->id || !category || category > mem.count || stack > attribution.stacks) goto done;
+    if (!plp_public_name(name)) name = "";
+    for (i = 0; i < attribution.groups; ++i)
+    {
+      row = &attribution.rows[i];
+      if (row->category == category && row->stack == stack && strcmp(row->name, name) == 0) break;
+    }
+    if (i == 256) goto done;
+    if (i == attribution.groups)
+    {
+      row = &attribution.rows[attribution.groups++];
+      row->category = category; row->stack = stack;
+      memcpy(row->name, name, strlen(name) + 1);
+    }
+  }
+  else
+  {
+    if (!item->id) goto done;
+    i = item->group - 1;
+    category = attribution.rows[i].category;
+  }
+  row = &attribution.rows[i];
+  old = item->bytes;
+  if (bytes > old)
+  {
+    uint32_t parent = category;
+    if (UINT64_MAX - row->acquired < bytes - old) goto done;
+    while (parent)
+    {
+      if (mem.categories[parent-1].bytes > INT64_MAX - (int64_t)(bytes-old)) goto done;
+      parent = mem.categories[parent-1].parent;
+    }
+    row->acquired += bytes - old;
+  }
+  else row->released += old - bytes;
+  plp_add_bytes_locked(category, (int64_t)bytes - (int64_t)old);
+  row->bytes = row->bytes - old + bytes;
+  item->bytes = bytes;
+  if (op == 0)
+  {
+    item->id = id; item->group = i + 1;
+    ++row->count; ++mem.categories[category-1].own_allocations; ++mem.categories[category-1].allocs;
+  }
+  if (op == 2)
+  {
+    item->id = 0; /* group remains a probe-chain tombstone */
+    --row->count; --mem.categories[category-1].own_allocations; ++mem.categories[category-1].frees;
+  }
+  ok = 1;
+done:
+  if (!ok && attribution.dropped != UINT32_MAX) ++attribution.dropped;
+  plp_lock_release(&mem.lock);
+  inside_tracking = 0;
+  return ok;
+}
+
+int plp_track_alloc(uint32_t category, uint64_t id, uint64_t bytes, uint32_t stack, const char* name)
+{ return plp_track_change(0, category, id, bytes, stack, name); }
+int plp_track_resize(uint64_t id, uint64_t bytes) { return plp_track_change(1, 0, id, bytes, 0, NULL); }
+int plp_track_free(uint64_t id) { return plp_track_change(2, 0, id, 0, 0, NULL); }
+
+int plp_memory_detail_reset(void)
+{
+  uint32_t i;
+  plp_lock_acquire(&mem.lock);
+  for (i = 0; i < attribution.groups; ++i)
+    if (attribution.rows[i].count) { plp_lock_release(&mem.lock); return 0; }
+  memset(&attribution, 0, sizeof(attribution));
+  memset(tracked, 0, sizeof(tracked));
+  if (!++attribution_epoch) ++attribution_epoch;
+  plp_lock_release(&mem.lock);
+  return 1;
+}
+
+int plp_gpu_assets(const char* category, const plp_gpu_asset* rows, uint32_t count)
+{
+  plp_asset_record temp[256];
+  uint32_t i, j, kept = 0, index, cat;
+  uint64_t total = 0;
+  if (count > 256 || (count && !rows) || !(cat = plp_public_id(category))) return 0;
+  for (i = 0; i < count; ++i)
+  {
+    const plp_gpu_asset* a = &rows[i];
+    plp_asset_record v = {cat, a->backing_id, a->bytes, a->resource_id,
+      {a->version, plp_public_id(a->asset_key), plp_public_id(a->label), plp_public_id(a->material),
+       plp_public_id(a->slot), plp_public_id(a->format), a->authored_width, a->authored_height,
+       a->streamed_width, a->streamed_height, a->first_mip, a->mip_count}};
+    if (!v.backing || !v.resource) return 0;
+    for (j = 0; j < i && temp[j].backing != v.backing; ++j) {}
+    if (j < i && temp[j].bytes != v.bytes) return 0;
+    if (j == i)
+    {
+      if (UINT64_MAX - total < v.bytes) return 0;
+      total += v.bytes;
+    }
+    temp[i] = v;
+  }
+  plp_lock_acquire(&mem.lock);
+  for (index = 0; index < mem.gpu_count && mem.gpu[index].name_id != cat; ++index) {}
+  if (index >= PLP_MAX_MEMORY_CATEGORIES) goto fail;
+  for (i = 0; i < attribution.assets; ++i)
+    if (attribution.gpu[i].category != cat)
+    {
+      ++kept;
+      for (j = 0; j < count; ++j)
+        if (temp[j].backing == attribution.gpu[i].backing) goto fail;
+    }
+  if (kept + count > 256) goto fail;
+  kept = 0;
+  for (i = 0; i < attribution.assets; ++i)
+    if (attribution.gpu[i].category != cat) attribution.gpu[kept++] = attribution.gpu[i];
+  memcpy(attribution.gpu + kept, temp, count * sizeof(*temp));
+  attribution.assets = kept + count;
+  attribution.epoch = attribution_epoch;
+  if (index == mem.gpu_count) ++mem.gpu_count;
+  mem.gpu[index].name_id = cat;
+  mem.gpu[index].bytes = total;
+  plp_lock_release(&mem.lock);
+  return 1;
+fail:
+  plp_lock_release(&mem.lock);
+  return 0;
+}
+
 /* Index + 1 of the category named 'name_id', created under 'parent' (index + 1, 0 = top level) when it is new. 0 when
    the table is full. mem.lock held. */
 static uint32_t plp_find_category_locked(uint32_t name_id, uint32_t parent)
@@ -2524,6 +2800,14 @@ void plp_gpu_memory(const char* category, uint64_t bytes)
     if (i == mem.gpu_count)
       mem.gpu[mem.gpu_count++].name_id = name_id;
     mem.gpu[i].bytes = bytes;
+    /* A raw category update supersedes any previous structured inventory. */
+    for (i = 0; i < attribution.assets;)
+    {
+      if (attribution.gpu[i].category == name_id)
+        attribution.gpu[i] = attribution.gpu[--attribution.assets];
+      else
+        ++i;
+    }
   }
   plp_lock_release(&mem.lock);
 }

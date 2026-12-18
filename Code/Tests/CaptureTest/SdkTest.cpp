@@ -1,11 +1,16 @@
+#if defined(_WIN32) && !defined(_CRT_SECURE_NO_WARNINGS)
+#  define _CRT_SECURE_NO_WARNINGS // getenv
+#endif
 #include "TestMain.h"
 
 #include <plasma_profiler.h>
 #include <pprf/Analysis.h>
+#include <pprf/MemoryAnalysis.h>
 #include <pprf/Capture.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <thread>
 
@@ -1004,6 +1009,8 @@ TEST(SdkDetailGatesGpuAndMemory)
   const std::uint64_t base = plp_time_us();
   plp_gpu_calibrate(base, Ticks(base), 10000000);
   const std::uint32_t pool = plp_memory_category("Gating pool", nullptr);
+  CHECK(plp_memory_stack_period(8));
+  CHECK(plp_track_alloc(pool, 908, 128, 0, "Game/Live"));
 
   struct Phase
   {
@@ -1063,7 +1070,12 @@ TEST(SdkDetailGatesGpuAndMemory)
       ++frames;
       withGpu += f->gpu.empty() ? 0 : 1;
       for (const MemoryPacket& m : live.GetMemory())
-        withMemory += m.frameIndex == index ? 1 : 0;
+        if (m.frameIndex == index)
+        {
+          ++withMemory;
+          CHECK(!m.detail.groups.empty() && m.detail.groups.front().name == "Game/Live");
+          CHECK_EQ(m.detail.stackPeriod,8u);
+        }
     }
     std::printf("  detail %d: %zu frames, %zu with GPU passes, %zu with memory\n", static_cast<int>(phase.detail), frames, withGpu, withMemory);
     CHECK(frames >= 5);
@@ -1076,10 +1088,164 @@ TEST(SdkDetailGatesGpuAndMemory)
   if (file)
   {
     CHECK_EQ(file->GetMemory().size(), file->GetFrames().size());
+    CHECK(!file->GetMemory().empty() && !file->GetMemory().back().detail.groups.empty() &&
+      file->GetMemory().back().detail.groups.front().name == "Game/Live");
+    memory::Index recorded(file->GetMemory());
+    for (const auto& sample : live.GetMemory())
+    {
+      const auto* matching = recorded.At(sample.frameIndex);
+      CHECK(matching && matching->frameIndex == sample.frameIndex);
+      if (!matching) continue;
+      std::vector<std::uint8_t> networkBytes, fileBytes;
+      Writer(networkBytes).Write(sample);
+      Writer(fileBytes).Write(*matching);
+      CHECK(networkBytes == fileBytes);
+    }
     std::size_t withGpu = 0;
     for (const FrameRecord& f : file->GetFrames())
       withGpu += f.gpu.empty() ? 0 : 1;
     CHECK(withGpu >= 30u);
   }
+  CHECK(plp_track_free(908));
+  CHECK(plp_memory_detail_reset());
   std::filesystem::remove(path);
+}
+
+TEST(MemoryAttribution)
+{
+  using namespace pprf::memory;
+  CHECK(Matches("Game", "Game"));
+  CHECK(Matches("Game/Inventory/Items", "Game"));
+  CHECK(!Matches("Gameplay", "Game"));
+  CHECK(!Matches("game", "Game"));
+  const float spikes[] = {1, 9, 4, 2};
+  CHECK_EQ(Peak(spikes,0,4), 1u);
+  std::vector<MemoryPacket> shuffled(2);
+  shuffled[0].frameIndex = 12;
+  shuffled[1].frameIndex = 5;
+  Index index(shuffled);
+  CHECK(!index.At(4));
+  CHECK(index.At(11) == &shuffled[1]);
+
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  const auto example = TempCapture("plprof-attribution-example.plprof").string();
+  const auto roundtrip = TempCapture("plprof-attribution-replay.plprof");
+  config.capture_path = example.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+  auto heap = plp_memory_category("Shared heap", nullptr);
+  plp_memory_site path[] = {{10,"Game::Tick",nullptr,0},{20,"Scene::Load",nullptr,0},{30,"Pool::Grow","Pool.cpp",93}};
+  auto stack = plp_memory_stack(path,3);
+  CHECK(stack && stack == plp_memory_stack(path,3));
+  path[2].key = 31;
+  auto other = plp_memory_stack(path,3);
+  CHECK(other != stack);
+  constexpr uint64_t M = 1048576;
+  CHECK(plp_track_alloc(heap,1,32*M,stack,"Game/Inventory/Items"));
+  CHECK(plp_track_alloc(heap,2,192*M,stack,"Engine/ScenePool"));
+  CHECK(plp_track_alloc(heap,3,64*M,other,"Gameplay"));
+  const auto privateName = std::string(1, 'C') + ':' + '/' + "private/file";
+  CHECK(plp_track_alloc(heap,4,16*M,0,privateName.c_str()));
+  CHECK(plp_track_alloc(heap,5,32*M,stack,"Game/Inventory"));
+  plp_gpu_asset assets[] = {
+    {1,6*M,303,4,"quarry/tx-7421","Rock_N.png","Basalt wall","Normal","BC5",8192,8192,2048,2048,2,12},
+    {1,6*M,303,4,"quarry/tx-7421","Rock_N.png","Basalt steps","Normal","BC5",8192,8192,2048,2048,2,12},
+    {2,6*M,890,3,"quarry/tx-9650","Rock_N.png","Granite","Normal","BC5",2048,2048,2048,2048,0,12},
+    {3,22*M,412,1,"quarry/tx-1208","Rock_D.png","Basalt wall","Diffuse","BC7",4096,4096,4096,4096,0,13},
+    {4,3*M,413,2,"quarry/tx-1209","Rock_AO.png","Basalt wall","Occlusion","BC4",2048,2048,2048,2048,0,12}};
+  CHECK(plp_gpu_assets("Textures",assets,5));
+  PLP_FRAME();
+  CHECK(plp_track_resize(1,96*M));
+  CHECK(plp_track_alloc(heap,6,96*M,stack,"Game/Inventory/Items"));
+  CHECK(plp_track_free(6));
+  for (int i=0;i<2;++i)
+  {
+    assets[i].bytes=86*M;
+    assets[i].version=6;
+    assets[i].streamed_width=assets[i].streamed_height=8192;
+    assets[i].first_mip=0; assets[i].mip_count=14;
+  }
+  CHECK(plp_gpu_assets("Textures",assets,5));
+  PLP_FRAME();
+  plp_shutdown();
+  for (uint64_t id=1;id<=5;++id) CHECK(plp_track_free(id));
+  CHECK(plp_memory_detail_reset());
+  auto file=Capture::Load(example);
+  CHECK(file && file->GetMemory().size() >= 2);
+  if (!file || file->GetMemory().size()<2) return;
+  for(auto format : {FileFormat::V2,FileFormat::V3,FileFormat::V3Zstd})
+  {
+    CHECK(file->Save(roundtrip,nullptr,format));
+    auto cap=Capture::Load(roundtrip);
+    CHECK(cap && cap->GetMemory().size()>=2);
+    if (!cap || cap->GetMemory().size()<2) return;
+    auto& m=cap->GetMemory()[1];
+    CHECK(cap->FindString("Pool::Grow") != 0);
+    CHECK(cap->FindString(privateName) == 0);
+    auto v=Heap(*cap,m,"Game");
+    CHECK(v.valid && v.root.live==128*M);
+    CHECK_EQ(Heap(*cap,m,"Game/Inventory/Items").root.live,96*M);
+    CHECK_EQ(Heap(*cap,cap->GetMemory()[0],"Game").root.live,64*M);
+    CHECK_EQ(v.root.released,96*M);
+    CHECK(m.detail.groups.size()==5 && m.detail.groups[3].name.empty());
+    auto tree=Heap(*cap,m);
+    CHECK(tree.root.children.at(10).children.at(20).children.size()==2);
+    auto gpu=Gpu(*cap,m);
+    auto& textures=gpu.root.children.at(cap->FindString("Textures"));
+    CHECK(gpu.valid && textures.live==117*M && textures.children.size()==4);
+    CHECK(textures.children.at(1).copy=="quarry/tx-7421");
+    CHECK(textures.children.at(1).info.find("Basalt steps")!=std::string::npos);
+    CHECK(textures.children.at(2).copy=="quarry/tx-9650");
+  }
+  if (!std::getenv("PLP_KEEP_MEMORY_FIXTURE"))
+  {
+    std::filesystem::remove(example);
+    std::filesystem::remove(roundtrip);
+  }
+}
+
+TEST(MemoryDetailValidation)
+{
+  // Empty v1 extension on an otherwise unmodified v2 Memory payload.
+  const std::vector<std::uint8_t> golden = {9,2,0,64,12,0,0,0, 0,0,0,0,0, 1,1,0,0,0,0,0};
+  MemoryPacket m;
+  m.detail.epoch = 1;
+  std::vector<std::uint8_t> encoded;
+  Writer(encoded).Write(m);
+  CHECK(encoded == golden);
+  Capture decoded;
+  CHECK(decoded.Feed(golden).Ok() && decoded.GetMemory().size() == 1);
+  m.detail.groups.push_back({1,1,"Bad stack",32,1,32,0});
+  auto rejected = [&](){
+    std::vector<std::uint8_t> bytes;
+    Writer(bytes).Write(m);
+    Capture c;
+    return !c.Feed(bytes).Ok() && c.GetMemory().empty();
+  };
+  CHECK(rejected());
+  m.detail.groups.front().stack = 0;
+  m.detail.groups.front().name.assign(97,'a');
+  CHECK(rejected());
+  m.detail.groups.front().name.clear();
+  m.detail.groups.front().released = 1;
+  CHECK(rejected());
+  m.detail.groups.resize(257);
+  CHECK(rejected());
+  auto pool = plp_memory_category("Failure checks",nullptr);
+  CHECK(plp_track_alloc(pool,1,10,0,nullptr));
+  CHECK(!plp_track_alloc(pool,1,12,0,nullptr));
+  CHECK(!plp_memory_detail_reset());
+  CHECK(plp_track_free(1));
+  CHECK(!plp_track_free(1));
+  CHECK(plp_memory_detail_reset());
+  plp_gpu_asset repeated[2]{};
+  repeated[0].resource_id = repeated[1].resource_id = 1;
+  repeated[0].backing_id = repeated[1].backing_id = 2;
+  repeated[0].bytes = 42;
+  CHECK(!plp_gpu_assets("Rejected", repeated, 2));
+  repeated[1].bytes = 42;
+  CHECK(plp_gpu_assets("Aliases",repeated,2));
+  CHECK(!plp_gpu_assets("Overlapping",repeated,1));
+  CHECK(plp_memory_detail_reset());
 }

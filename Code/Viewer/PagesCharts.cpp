@@ -1,5 +1,6 @@
 // The pages built around charts: Counters, Memory and Compare, and the plot they share.
 #include <Viewer/ViewerApp.h>
+#include <pprf/MemoryAnalysis.h>
 
 #include <algorithm>
 #include <cmath>
@@ -157,7 +158,8 @@ namespace ppv
           gap = true;
           continue;
         }
-        const plUiVec2 point(xOf(static_cast<double>(first) + (static_cast<double>(i0) + 0.5)), yOf(v));
+        const double center = (static_cast<double>(c) + 0.5) * static_cast<double>(n) / static_cast<double>(drawn);
+        const plUiVec2 point(xOf(static_cast<double>(first) + center), yOf(v));
         if (gap && haveLast)
         {
           flush();
@@ -193,7 +195,12 @@ namespace ppv
     bool hovered = false, held = false;
     m_Ui.ButtonBehavior(id, plot, &hovered, &held);
     const double frac = std::clamp((input.m_vMousePos.x - plot.x) / plot.width, 0.0f, 1.0f);
-    const std::size_t mouseSlot = std::min(first + static_cast<std::size_t>(frac * static_cast<double>(count)), first + count - 1);
+    std::size_t mouseSlot = std::min(first + static_cast<std::size_t>(frac * static_cast<double>(count)), first + count - 1);
+    if (series.size() == 1 && columns < count && series.front().values.size() == count)
+    {
+      const auto c = std::min(columns - 1, static_cast<std::size_t>(frac * static_cast<double>(columns)));
+      mouseSlot = first + pprf::memory::Peak(series.front().values, c * count / columns, (c + 1) * count / columns);
+    }
     if (held)
     {
       if (input.m_bMousePressed)
@@ -581,160 +588,253 @@ namespace ppv
 
   void ViewerApp::DrawMemoryPage(const plUiRect& rect)
   {
-    plUiDrawBuilder& b = m_Ui.GetBuilder();
-    const plUiTheme& T = m_Theme;
-    Session& s = *m_Session;
+    using namespace pprf::memory;
+    auto& ui = m_Memory;
+    auto& s = *m_Session;
     const auto& packets = s.cap.GetMemory();
-    if (packets.empty())
+    if (packets.empty() || !s.FrameCount())
     {
-      EmptyState(rect, "No memory data", "To fill this page, report allocations with plp_memory_alloc and plp_memory_free, or totals with PLP_MEMORY and PLP_GPU_MEMORY. Live, memory arrives at the Full and Deep detail levels.");
+      EmptyState(rect, "No memory samples", "Report heap or GPU memory in the producer. Live recording requires Full or Deep detail.");
       return;
     }
-
-    std::size_t first = 0, count = 0;
-    RibbonWindow(first, count);
-
-    const auto heapOf = [](const pprf::MemoryPacket& p)
+    const Index index(packets);
+    auto& draw = m_Ui.GetBuilder();
+    const auto& t = m_Theme;
+    const float x = rect.x + kPad, w = rect.width - 2*kPad;
+    float y = rect.y + 8;
+    static const char* const tracks[] = {"Heap memory","GPU memory"};
+    static const char* const modes[] = {"Timeline","Treemap"};
+    const auto oldTrack = ui.track;
+    m_Ui.Segmented(m_Ui.GetId("MemTrack"), {x,y,228,28}, std::span(tracks), ui.track);
+    m_Ui.Segmented(m_Ui.GetId("MemMode"), {x+240,y,186,28}, std::span(modes), ui.mode);
+    if (oldTrack != ui.track) { ui.selected.clear(); ui.scroll = 0; }
+    const bool gpu = ui.track != 0;
+    const auto frame = [&](size_t i){ return s.Frames()[i].frame.frameIndex; };
+    auto sample = [&](size_t i){ return index.At(frame(i)); };
+    float bx = x + 438;
+    if (!gpu && sample(s.selLast) && !sample(s.selLast)->detail.groups.empty() &&
+        ToolButton(bx,y,ui.allocators ? "Call tree" : "Allocators"))
     {
-      std::uint64_t bytes = 0;
-      for (const pprf::AllocatorSample& a : p.allocators)
-        bytes += a.parentAllocatorId == 0 && a.parentNameId == 0 ? a.liveBytes : 0;
-      return bytes;
-    };
-    const auto gpuOf = [](const pprf::MemoryPacket& p)
-    {
-      std::uint64_t bytes = 0;
-      for (const pprf::GpuMemorySample& g : p.gpu)
-        bytes += g.bytes;
-      return bytes;
-    };
-
-    // every frame shows the newest snapshot taken up to it
-    std::vector<PlotSeries> heap(1), gpu(1);
-    heap[0].label = "Heap";
-    heap[0].color = T.m_Accent;
-    gpu[0].label = "GPU";
-    gpu[0].color = Color(226, 226, 232, 255);
-    heap[0].values.assign(count, kNaN);
-    gpu[0].values.assign(count, kNaN);
-    std::size_t pi = 0;
-    const pprf::MemoryPacket* snapshot = nullptr;
-    for (std::size_t k = 0; k < count; ++k)
-    {
-      const std::uint64_t frameIndex = s.Frames()[first + k].frame.frameIndex;
-      while (pi + 1 < packets.size() && packets[pi + 1].frameIndex <= frameIndex)
-        ++pi;
-      if (packets[pi].frameIndex > frameIndex)
-        continue;
-      heap[0].values[k] = static_cast<float>(heapOf(packets[pi]));
-      gpu[0].values[k] = static_cast<float>(gpuOf(packets[pi]));
+      ui.allocators = !ui.allocators;
+      ui.selected.clear();
+      ui.scroll = 0;
     }
-    const std::uint64_t selectedFrame = s.Frames()[s.selLast].frame.frameIndex;
-    for (const pprf::MemoryPacket& p : packets)
+    y += 36;
+    const float chartH = std::clamp(rect.height * .24f, 92.f, 188.f);
+    if (!ui.mode)
     {
-      if (p.frameIndex <= selectedFrame || snapshot == nullptr)
-        snapshot = &p;
-    }
-
-    const float x = rect.x + kPad;
-    const float w = rect.width - kPad * 2.0f;
-    const float plotH = std::clamp(rect.height * 0.3f, 120.0f, 200.0f);
-    const float halfW = (w - 10.0f) * 0.5f;
-    DrawPlot(m_Ui.GetId("HeapPlot"), plUiRect(x, rect.y + kPad, halfW, plotH), "Heap memory", heap, first, count, "bytes", false);
-    DrawPlot(m_Ui.GetId("GpuMemPlot"), plUiRect(x + halfW + 10.0f, rect.y + kPad, halfW, plotH), "GPU memory", gpu, first, count, "bytes", false);
-
-    float y = rect.y + kPad + plotH + 14.0f;
-    Text(plUiRect(x, y, w, 16.0f), "AT FRAME " + FmtCount(snapshot->frameIndex), 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
-    y += 22.0f;
-    const float gpuW = std::clamp(w * 0.32f, 240.0f, 380.0f);
-    const plUiRect treeRect(x, y, w - gpuW - 12.0f, rect.y + rect.height - y - kPad);
-
-    // --- allocators as a tree ---
-    const auto idOf = [](const pprf::AllocatorSample& a) -> std::uint64_t { return a.allocatorId != 0 ? a.allocatorId : 0x100000000ull | a.nameId; };
-    const auto parentOf = [](const pprf::AllocatorSample& a) -> std::uint64_t { return a.parentAllocatorId != 0 ? a.parentAllocatorId : a.parentNameId != 0 ? 0x100000000ull | a.parentNameId : plUiTreeRoot; };
-    std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> children;
-    std::unordered_map<std::uint64_t, std::uint32_t> indexOf;
-    for (std::uint32_t i = 0; i < snapshot->allocators.size(); ++i)
-    {
-      children[parentOf(snapshot->allocators[i])].push_back(i);
-      indexOf[idOf(snapshot->allocators[i])] = i;
-    }
-    for (auto& [parent, list] : children)
-      std::sort(list.begin(), list.end(), [&](std::uint32_t a, std::uint32_t c) { return snapshot->allocators[a].liveBytes > snapshot->allocators[c].liveBytes; });
-    if (m_MemoryTree.m_Expanded.empty())
-    {
-      for (const std::uint32_t root : children[plUiTreeRoot])
-        m_MemoryTree.SetExpanded(idOf(snapshot->allocators[root]), true);
-    }
-
-    static const plUiTableColumn kColumns[] = {
-      {"ALLOCATOR", 170.0f, 120.0f, plUiTextHAlign::Left, false, true},
-      {"IN USE", 88.0f, 70.0f, plUiTextHAlign::Right, false, false},
-      {"PEAK", 88.0f, 70.0f, plUiTextHAlign::Right, false, false},
-      {"ALLOCATIONS", 104.0f, 80.0f, plUiTextHAlign::Right, false, false},
-      {"ALL TIME", 92.0f, 70.0f, plUiTextHAlign::Right, false, false},
-    };
-    plUiTreeModel model;
-    model.m_GetChildCount = [&](std::uint64_t parent) -> std::uint32_t
-    {
-      const auto it = children.find(parent);
-      return it == children.end() ? 0 : static_cast<std::uint32_t>(it->second.size());
-    };
-    model.m_GetChild = [&](std::uint64_t parent, std::uint32_t index) -> std::uint64_t { return idOf(snapshot->allocators[children[parent][index]]); };
-    model.m_GetLabel = [&](std::uint64_t item, plUiString& out_label)
-    {
-      const auto it = indexOf.find(item);
-      if (it != indexOf.end())
-        out_label = SV(s.Name(snapshot->allocators[it->second].nameId));
-    };
-    model.m_DrawCell = [&](std::uint64_t item, std::uint32_t col, const plUiRect&, plUiTableCellContext& ctx)
-    {
-      const auto it = indexOf.find(item);
-      if (it == indexOf.end())
-        return;
-      const pprf::AllocatorSample& a = snapshot->allocators[it->second];
-      switch (col)
+      size_t first = 0, count = 0;
+      RibbonWindow(first,count);
+      PlotSeries series;
+      series.color = gpu ? Color(226,226,232,255) : t.m_Accent;
+      series.label = gpu ? "GPU" : "Heap";
+      series.values.assign(count,kNaN);
+      for (size_t i=0;i<count;++i)
       {
-        case 1: ctx.Text(SV(FmtBytes(a.liveBytes))); break;
-        case 2: ctx.TextDim(SV(FmtBytes(a.peakBytes))); break;
-        case 3: ctx.TextDim(SV(FmtCount(a.liveAllocations))); break;
-        case 4: ctx.TextDim(SV(FmtCount(a.allocs))); break;
-        default: break;
+        auto p = sample(first+i);
+        if (!p || (gpu ? p->gpu.empty() : p->allocators.empty())) continue;
+        double sum = 0;
+        if (gpu) { for (auto& a : p->gpu) sum += static_cast<double>(a.bytes); }
+        else { for (auto& a : p->allocators) if (!a.parentAllocatorId && !a.parentNameId) sum += static_cast<double>(a.liveBytes); }
+        series.values[i] = static_cast<float>(sum);
       }
+      DrawPlot(m_Ui.GetId("MemPlot"), {x,y,w,chartH}, gpu ? "Reported GPU category sum" : "Live heap", {series}, first,count,"bytes",false);
+      y += chartH + 6;
+    }
+    // Resolve after the plot has processed input. A single click compares consecutive observations.
+    auto current = sample(s.selLast);
+    if (!current || (gpu ? current->gpu.empty() : current->allocators.empty()))
+    {
+      Text({x,y,w,26}, "No sample at or before this frame for this track.",13,t.m_TextDim);
+      return;
+    }
+    const auto* prior = s.selFirst != s.selLast ? sample(s.selFirst) : current->frameIndex ? index.At(current->frameIndex-1) : nullptr;
+    if (prior && (prior->generation != current->generation || prior == current ||
+        (gpu ? prior->gpu.empty() : prior->allocators.empty()))) prior = nullptr;
+    const auto build = [&](const pprf::MemoryPacket& p){
+      return gpu ? Gpu(s.cap,p) : Heap(s.cap,p,ui.prefix,ui.search.m_sText.c_str(),ui.unnamed,ui.allocators);
     };
-    plUiTableStyle style;
-    style.m_fRowHeight = 25.0f;
-    plUiTree::Draw(m_Ui, m_Ui.GetId("MemoryTree"), treeRect, std::span(kColumns), model, m_MemoryTree, style);
-
-    // --- GPU memory by category ---
-    const plUiRect panel(x + w - gpuW, y, gpuW, treeRect.height);
-    Panel(panel);
-    const std::uint64_t gpuTotal = gpuOf(*snapshot);
-    Text(plUiRect(panel.x + 14.0f, panel.y + 10.0f, panel.width - 28.0f, 18.0f), "GPU memory", 12.5f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
-    Text(plUiRect(panel.x + 14.0f, panel.y + 10.0f, panel.width - 28.0f, 18.0f), FmtBytes(gpuTotal), 12.5f, T.m_TextDim, plUiTextHAlign::Right);
-    if (snapshot->gpu.empty())
-      Text(plUiRect(panel.x + 14.0f, panel.y + 40.0f, panel.width - 28.0f, 18.0f), "Not reported.", 12.5f, T.m_TextDim);
+    auto v = build(*current);
+    auto a = prior ? build(*prior) : View{};
+    if (!v.valid) { Text({x,y,w,24},"Inconsistent memory records. Breakdown unavailable.",13,t.m_TextDim); return; }
+    if (!a.valid || a.calls != v.calls || (prior && prior->detail.epoch != current->detail.epoch)) prior = nullptr;
+    auto delta = [](Id from, Id to){ return from == to ? std::string("0") : (from > to ? "-" : "+") + FmtBytes(from > to ? from-to : to-from); };
+    std::string heading = prior ? "A  " + FmtCount(prior->frameIndex) + "     " : "No baseline     ";
+    heading += "B  " + FmtCount(current->frameIndex) + (current->frameIndex < frame(s.selLast) ? " (held)" : "") +
+      "      Total  " + FmtBytes(v.total) + (prior ? "    " + delta(a.total,v.total) : "");
+    if (current->detail.dropped)
+    {
+      heading += "    INCOMPLETE   rejected operations " + FmtCount(current->detail.dropped);
+      prior = nullptr;
+    }
+    Text({x,y,w,22},heading,13,t.m_Text);
+    y += 25;
+    if (v.calls)
+    {
+      const auto choose = [&](std::string path, bool unnamed) {
+        ui.prefix = path; ui.unnamed = unnamed; ui.search.SetText("");
+        ui.prefixPage = 0; ui.scroll = 0; ui.selected.clear();
+      };
+      bx = x;
+      if (ToolButton(bx,y,"All")) choose({},false);
+      if (ToolButton(bx,y,"Unnamed")) choose({},true);
+      const auto parent = ui.prefix.rfind('/');
+      if (!ui.prefix.empty() && ToolButton(bx,y,"Up")) choose(parent == std::string::npos ? "" : ui.prefix.substr(0,parent),false);
+      std::vector<std::string> children;
+      for (auto& p : v.prefixes)
+      {
+        if (p == ui.prefix || !Matches(p,ui.prefix)) continue;
+        if (p.find('/',ui.prefix.empty()?0:ui.prefix.size()+1) == std::string::npos) children.push_back(p);
+      }
+      if (ui.prefixPage >= children.size()) ui.prefixPage = 0;
+      unsigned next = ui.prefixPage;
+      for (;next<children.size();++next)
+      {
+        auto label = children[next].substr(ui.prefix.empty()?0:ui.prefix.size()+1);
+        if (next != ui.prefixPage && bx+TextWidth(label,13)+32 > x+w-240) break;
+        if (m_Ui.Button(m_Ui.GetId(0x22110000u+next),{bx,y,std::min(144.f,TextWidth(label,13)+24),28},SV(label),plUiButtonStyle::Secondary))
+          choose(children[next],false);
+        bx += std::min(144.f,TextWidth(label,13)+24)+6;
+      }
+      if ((next < children.size() || ui.prefixPage) && ToolButton(bx,y,"More")) ui.prefixPage = next;
+      plUiTextEditOptions opt;
+      opt.m_bSearch = true; opt.m_sPlaceholder = "Search names";
+      if (bx < x+w-90) plUiTextEdit::Draw(m_Ui,m_Ui.GetId("MemSearch"),{bx,y,x+w-bx,28},ui.search,opt);
+      y += 32;
+      Text({x,y,w,20}, (ui.unnamed ? "Unnamed" : ui.prefix.empty() ? "All calls" : ui.prefix) +
+        "    Filtered " + FmtBytes(v.root.live) + (prior ? "  " + delta(a.root.live,v.root.live) : "") +
+        "    With stack " + FmtBytes(v.coverage) +
+        "    Unnamed in heap " + FmtBytes(v.unnamed) +
+        (current->detail.stackPeriod > 1 ? "    Stack sample 1/" + FmtCount(current->detail.stackPeriod) + " (observed only)" : ""),12,t.m_TextDim);
+      y += 22;
+    }
     else
     {
-      std::vector<std::uint32_t> order(snapshot->gpu.size());
-      for (std::uint32_t i = 0; i < order.size(); ++i)
-        order[i] = i;
-      std::sort(order.begin(), order.end(), [&](std::uint32_t a, std::uint32_t c) { return snapshot->gpu[a].bytes > snapshot->gpu[c].bytes; });
-      b.PushClip(panel);
-      float gy = panel.y + 40.0f;
-      const float barW = panel.width - 28.0f;
-      for (const std::uint32_t i : order)
-      {
-        const pprf::GpuMemorySample& g = snapshot->gpu[i];
-        const float share = gpuTotal > 0 ? static_cast<float>(static_cast<double>(g.bytes) / static_cast<double>(gpuTotal)) : 0.0f;
-        Text(plUiRect(panel.x + 14.0f, gy, barW, 18.0f), s.Name(g.categoryId), 12.5f, T.m_Text);
-        Text(plUiRect(panel.x + 14.0f, gy, barW, 18.0f), FmtBytes(g.bytes) + " \xC2\xB7 " + FmtPct(share), 12.0f, T.m_TextDim, plUiTextHAlign::Right);
-        b.AddRect(plUiRect(panel.x + 14.0f, gy + 22.0f, barW, 6.0f), T.m_Line, 3.0f);
-        b.AddRect(plUiRect(panel.x + 14.0f, gy + 22.0f, plUiMath::Max(barW * share, 2.0f), 6.0f), Color(170, 170, 178, 255), 3.0f);
-        gy += 42.0f;
-      }
-      b.PopClip();
+      Text({x,y,w,19},gpu ? (v.additive ? "Unique backing bytes. Streamed mips do not establish physical residency or budget." :
+        "Reported categories. Overlap and residency unknown.") : "Allocator totals. Select a row for peak and counters.",12,t.m_TextDim);
+      y += 21;
     }
+
+    struct Row { const Node* node; const Node* old; std::string path; int depth; };
+    std::vector<Row> rows;
+    auto flatten = [&](auto&& recurse,const Node& node,const Node* old,std::string path,int depth)->void {
+      std::vector<Id> ids;
+      for (auto& entry : node.children) ids.push_back(entry.first);
+      std::stable_sort(ids.begin(),ids.end(),[&](Id l, Id r){return node.children.at(l).live > node.children.at(r).live;});
+      for (Id id : ids)
+      {
+        const auto& child = node.children.at(id);
+        const auto* prev = old && old->children.contains(id) ? &old->children.at(id) : nullptr;
+        auto key = path+"/"+std::to_string(id);
+        rows.push_back({&child,prev,key,depth});
+        if (!child.children.empty() && !ui.folded.contains(key)) recurse(recurse,child,prev,key,depth+1);
+      }
+    };
+    flatten(flatten,v.root,prior ? &a.root : nullptr,gpu?"gpu":v.calls?"calls":"heap",0);
+    if (ui.mode)
+    {
+      if (!v.additive || !v.root.live)
+      {
+        Text({x,y,w,24},"Treemap unavailable without a positive, disjoint breakdown. Use the table below.",12,t.m_TextDim);
+        y += 28;
+      }
+      else
+      {
+        unsigned tile = 0;
+        auto layout = [&](auto&& visit,const Node& node,plUiRect box,std::string path,int level)->void{
+          Id remaining = node.live;
+          auto paint = [&](const Node& child,Id bytes,const std::string& key,bool self){
+            if (!bytes || !remaining) return;
+            plUiRect part = box;
+            const float fraction = static_cast<float>(static_cast<double>(bytes)/static_cast<double>(remaining));
+            if (box.width > box.height) { part.width *= fraction; box.x += part.width; box.width -= part.width; }
+            else { part.height *= fraction; box.y += part.height; box.height -= part.height; }
+            remaining -= bytes;
+            if (!self && !child.children.empty() && !ui.folded.contains(key)) { visit(visit,child,part,key,level+1); return; }
+            if (part.width < 2 || part.height < 2) return;
+            ++tile;
+            part.width -= 1; part.height -= 1;
+            bool hover = false;
+            if (m_Ui.ButtonBehavior(m_Ui.GetId(0x44200000u+tile),part,&hover)) ui.selected = key;
+            const auto color = tile%3==0 ? Color(53,80,114,255) : tile%3==1 ? Color(24,92,108,255) : Color(46,92,76,255);
+            draw.AddRect(part,ui.selected==key||hover ? plUiTheme::Mix(color,t.m_Accent,.35f) : color);
+            const auto label = child.label+(self?" (self)":"");
+            if (hover) HoverCard(label,FmtBytes(bytes),FmtPct(static_cast<double>(bytes)/static_cast<double>(v.root.live))+" of view");
+            if (part.width>58 && part.height>21)
+            {
+              draw.PushClip(part);
+              Text({part.x+5,part.y+2,part.width-8,17},label,12,t.m_Text);
+              if (part.height>39) Text({part.x+5,part.y+19,part.width-8,17},FmtBytes(bytes),12,t.m_Text);
+              draw.PopClip();
+            }
+          };
+          for (auto& [id,child] : node.children) paint(child,child.live,path+"/"+std::to_string(id),false);
+          if (node.self) paint(node,node.self,path,true);
+        };
+        layout(layout,v.root,{x,y,w,chartH},gpu?"gpu":v.calls?"calls":"heap",0);
+        y += chartH + 6;
+      }
+    }
+    const float split = x+w*.43f, col = (x+w-split)/5;
+    auto cells = [&](float top,const std::string& title,const std::array<std::string,5>& data,Color color,float indent){
+      Text({x+indent,top,std::max(1.f,split-x-indent-6),23},title,12,color);
+      for(unsigned i=0;i<5;++i) Text({split+col*i,top,col-5,23},data[i],11.5f,color,plUiTextHAlign::Right);
+    };
+    cells(y,v.calls?"ALLOCATION CALL TREE":gpu?(v.additive?"GPU BACKING":"REPORTED CATEGORY"):"ALLOCATOR",
+      {"A","B LIVE","GROWTH",gpu?"SHARE":"SELF",gpu?"":"LIVE #"},t.m_TextFaint,4);
+    y += 25;
+    const float bottom = rect.y+rect.height-65;
+    if (bottom <= y) return;
+    const plUiRect list(x,y,w,bottom-y);
+    const float content = static_cast<float>(rows.size())*25;
+    const float start = m_Ui.BeginScrollArea(m_Ui.GetId("MemoryRows"),list,content,ui.scroll,false);
+    const Row* selected = nullptr;
+    for(unsigned i=0;i<rows.size();++i)
+    {
+      const auto& row = rows[i];
+      const auto& n = *row.node;
+      if (row.path == ui.selected) selected = &row;
+      float top = start + static_cast<float>(i)*25;
+      if (top+25<y || top>bottom) continue;
+      const float indent = std::min(split-x-50,static_cast<float>(row.depth)*14);
+      bool hover = false;
+      const plUiRect area(x,top,w-8,24);
+      if (m_Ui.ButtonBehavior(m_Ui.GetId(0x44300000u+i),area,&hover))
+      {
+        ui.selected = row.path;
+        selected = &row;
+        if (!n.children.empty() && m_Ui.GetInput().m_vMousePos.x < x+indent+25)
+        {
+          if (!ui.folded.erase(row.path)) ui.folded[row.path] = true;
+        }
+      }
+      if (hover || row.path==ui.selected) draw.AddRect(area,plUiTheme::Mix(t.m_Surface,t.m_Accent,.17f));
+      if (hover) HoverCard(n.label,n.info,FmtBytes(n.live));
+      std::string title = (n.children.empty()?"    ":ui.folded.contains(row.path)?">  ":"v  ")+n.label;
+      cells(top,title,{row.old?FmtBytes(row.old->live):"-",FmtBytes(n.live),row.old?delta(row.old->live,n.live):"-",
+        gpu?(v.additive&&v.total?FmtPct(static_cast<double>(n.live)/static_cast<double>(v.total)):"-"):FmtBytes(n.self),
+        gpu?"":FmtCount(n.count)},t.m_Text,indent+4);
+    }
+    m_Ui.EndScrollArea(list,content,ui.scroll);
+    if (rows.empty()) Text(list,"No matching names. Clear search or select All.",13,t.m_TextDim);
+    if (selected)
+    {
+      auto& n = *selected->node;
+      const auto* prev = selected->old;
+      std::string stats = n.label;
+      if (v.calls)
+      {
+        stats += "    Self # "+FmtCount(n.selfCount);
+        if (prev) stats += "    Live # " + FmtCount(prev->count) + " to " + FmtCount(n.count);
+        if (prev && prev->acquired<=n.acquired && prev->released<=n.released && !current->detail.dropped)
+          stats += "    Acquired "+FmtBytes(n.acquired-prev->acquired)+"    Returned "+FmtBytes(n.released-prev->released);
+      }
+      Text({x,bottom,w-105,22},stats,12,t.m_Accent);
+      Text({x,bottom+23,w,22},n.info,12,t.m_Text);
+      bx=x+w-100;
+      if (!n.copy.empty() && ToolButton(bx,bottom,"Copy ID")) m_App.SetClipboardText(SV(n.copy));
+    }
+    else Text({x,bottom,w,23},"Select a row for details. Drag the timeline or ribbon to compare two frames.",12,t.m_TextDim);
   }
 
   // ------------------------------------------------------------------------------------------------ Compare

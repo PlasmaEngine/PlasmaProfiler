@@ -211,7 +211,7 @@ namespace pprf
 
   void Writer::Write(const MemoryPacket& p)
   {
-    BeginPacket(PacketType::Memory);
+    BeginPacket(PacketType::Memory, p.detail.epoch ? MemoryHasDetail : 0);
     Var(p.timeUs);
     Var(p.frameIndex);
     Var(p.generation);
@@ -234,6 +234,34 @@ namespace pprf
     {
       Var(e.categoryId);
       Var(e.bytes);
+    }
+    const auto& d = p.detail;
+    if (d.epoch)
+    {
+      U8(1);
+      Var(d.epoch); Var(d.dropped); Var(d.stackPeriod);
+      Var(d.stacks.size());
+      for (const auto& stack : d.stacks)
+      {
+        Var(stack.size());
+        for (const auto& f : stack)
+        {
+          Var(f.key); Var(f.function); Var(f.file); Var(f.line);
+        }
+      }
+      Var(d.groups.size());
+      for (const auto& a : d.groups)
+      {
+        Var(a.allocator); Var(a.stack); String(a.name);
+        Var(a.bytes); Var(a.count); Var(a.acquired); Var(a.released);
+      }
+      Var(d.assets.size());
+      for (const auto& a : d.assets)
+      {
+        Var(a.category); Var(a.backing); Var(a.bytes); Var(a.resource);
+        Var(a.version); Var(a.key); Var(a.label); Var(a.material); Var(a.slot); Var(a.format);
+        Var(a.width); Var(a.height); Var(a.streamedWidth); Var(a.streamedHeight); Var(a.firstMip); Var(a.mipCount);
+      }
     }
     EndPacket();
   }
@@ -756,6 +784,48 @@ namespace pprf
           }
           if (r.error)
             return false;
+          if ((header.flags & MemoryHasDetail) != 0)
+          {
+            auto& d = p.detail;
+            if (r.Remaining() > 131072 || r.U8() != 1) return false;
+            d.epoch = r.Var32();
+            d.dropped = r.Var32();
+            d.stackPeriod = r.Var32();
+            const auto stacks = r.Count(1);
+            if (!d.epoch || stacks > 128) return false;
+            d.stacks.resize(stacks);
+            for (auto& stack : d.stacks)
+            {
+              const auto depth = r.Count(4);
+              if (!depth || depth > 16) return false;
+              stack.resize(depth);
+              for (auto& f : stack)
+              {
+                f = {r.Var(), r.Var32(), r.Var32(), r.Var32()};
+                if (!f.key) return false;
+              }
+            }
+            const auto groups = r.Count(7);
+            if (groups > 256) return false;
+            d.groups.resize(groups);
+            for (auto& a : d.groups)
+            {
+              a.allocator = r.Var32(); a.stack = r.Var32(); r.ReadString(a.name);
+              if (!a.allocator || a.stack > stacks || a.name.size() > 96) return false;
+              a.bytes = r.Var(); a.count = r.Var(); a.acquired = r.Var(); a.released = r.Var();
+              if (a.released > a.acquired || a.acquired - a.released != a.bytes) return false;
+            }
+            const auto assets = r.Count(16);
+            if (assets > 256) return false;
+            d.assets.resize(assets);
+            for (auto& a : d.assets)
+            {
+              a = {r.Var32(), r.Var(), r.Var(), r.Var(), r.Var32(), r.Var32(), r.Var32(), r.Var32(),
+                r.Var32(), r.Var32(), r.Var32(), r.Var32(), r.Var32(), r.Var32(), r.Var32(), r.Var32()};
+              if (!a.category || !a.backing || !a.resource) return false;
+            }
+            if (r.error || r.Remaining()) return false;
+          }
           sink.OnMemory(p);
           return true;
         }

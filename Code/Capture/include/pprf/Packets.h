@@ -218,6 +218,31 @@ namespace pprf
     std::uint64_t bytes = 0;
   };
 
+  constexpr std::uint16_t MemoryHasDetail = 0x4000;
+  struct MemorySite
+  {
+    std::uint64_t key;
+    std::uint32_t function, file, line;
+  };
+  struct AllocationGroup
+  {
+    std::uint32_t allocator, stack;
+    std::string name;
+    std::uint64_t bytes, count, acquired, released;
+  };
+  struct GpuAsset
+  {
+    std::uint32_t category;
+    std::uint64_t backing, bytes, resource;
+    std::uint32_t version, key, label, material, slot, format, width, height, streamedWidth, streamedHeight, firstMip, mipCount;
+  };
+  struct MemoryDetail
+  {
+    std::uint32_t epoch = 0, dropped = 0, stackPeriod = 0;
+    std::vector<std::vector<MemorySite>> stacks;
+    std::vector<AllocationGroup> groups;
+    std::vector<GpuAsset> assets;
+  };
   struct MemoryPacket
   {
     std::uint64_t timeUs = 0;
@@ -225,6 +250,7 @@ namespace pprf
     std::uint32_t generation = 0;
     std::vector<AllocatorSample> allocators;
     std::vector<GpuMemorySample> gpu;
+    MemoryDetail detail;
   };
 
   struct Marker

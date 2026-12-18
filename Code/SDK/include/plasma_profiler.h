@@ -194,6 +194,35 @@ void plp_memory_stats(uint32_t category, uint64_t bytes, uint64_t peak_bytes, ui
 /* Sets the bytes of a GPU memory category, e.g. "Textures" or "Render targets". */
 void plp_gpu_memory(const char* category, uint64_t bytes);
 
+/* Optional memory attribution. Configure outside allocator hooks. Do not also report tracked
+   allocations through plp_memory_alloc/free. IDs are nonzero and unique while live.
+   All strings are copied. Supply public labels and opaque asset keys only. */
+typedef struct plp_memory_site {
+  uint64_t key; /* producer-stable module/build + callsite identity, independent of label */
+  const char* function;
+  const char* file; /* optional basename only */
+  uint32_t line;
+} plp_memory_site;
+uint32_t plp_memory_stack(const plp_memory_site* callers_first, uint32_t depth);
+/* Optional declaration before the first tracked allocation. The producer chooses which
+   stacks to walk and passes stack 0 for the rest. Track every allocation and free. */
+int plp_memory_stack_period(uint32_t one_in);
+int plp_track_alloc(uint32_t category, uint64_t id, uint64_t bytes, uint32_t stack, const char* name);
+int plp_track_resize(uint64_t id, uint64_t bytes); /* after successful realloc only */
+int plp_track_free(uint64_t id);
+
+typedef struct plp_gpu_asset {
+  uint64_t backing_id, bytes, resource_id;
+  uint32_t version;
+  const char *asset_key, *label, *material, *slot, *format;
+  uint32_t authored_width, authored_height, streamed_width, streamed_height, first_mip, mip_count;
+} plp_gpu_asset;
+/* One complete disjoint category at a time. Repeated backing IDs denote the same whole
+   allocation. Categories must not overlap. Zero dimensions/count mean unknown. */
+int plp_gpu_assets(const char* category, const plp_gpu_asset* rows, uint32_t count);
+/* At a quiescent boundary after freeing tracked allocations. Invalidates stack handles. */
+int plp_memory_detail_reset(void);
+
 /* ---- statistics ---- */
 
 typedef struct plp_stats

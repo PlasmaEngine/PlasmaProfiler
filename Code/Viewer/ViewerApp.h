@@ -256,7 +256,16 @@ namespace ppv
     plUiTableState m_MarkersTable;
     std::uint32_t m_uiMarkerFilter = 0; ///< 0 all, else category + 1
     plUiTableState m_HitchesTable;
-    plUiTreeState m_MemoryTree;
+    struct MemoryUi
+    {
+      std::uint32_t track = 0, mode = 0;
+      bool unnamed = false, allocators = false;
+      std::string prefix, selected;
+      std::unordered_map<std::string, bool> folded;
+      plUiTextEditState search;
+      float scroll = 0;
+      unsigned prefixPage = 0;
+    } m_Memory;
     plUiTableState m_LeaksTable;
     std::uint32_t m_uiLeakFilter = 0;   ///< 0 all, else verdict + 1
     std::uint32_t m_uiLeakSelected = plUiInvalidIndex;

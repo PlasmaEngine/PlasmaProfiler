@@ -149,6 +149,11 @@ namespace ppv
       m_uiSamplesMode = tab % 2;
       m_uiTlShade = tab % 2;
       m_uiCompareKind = tab % 2;
+      if (m_Page == Page::Memory)
+      {
+        m_Memory.track = tab % 2;
+        m_Memory.mode = (tab / 2) % 2;
+      }
     }
     if (options.mouseX >= 0.0f)
       m_SnapshotInput.m_vMousePos = plUiVec2(options.mouseX, options.mouseY);
@@ -437,7 +442,7 @@ namespace ppv
     for (plUiTableState* table : {&m_ScopesTable, &m_GpuTable, &m_SamplesTable, &m_MarkersTable, &m_HitchesTable, &m_LeaksTable, &m_CompareTable, &m_InspectorTable})
       table->ClearSelection();
     m_ScopesTree = plUiTreeState();
-    m_MemoryTree = plUiTreeState();
+    m_Memory = MemoryUi{};
   }
 
   void ViewerApp::CloseSession()
