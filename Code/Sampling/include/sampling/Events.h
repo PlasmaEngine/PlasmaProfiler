@@ -8,6 +8,14 @@ namespace sampling
   class Events
   {
   public:
+    // Real-time sessions accept only stack-confirmed observations for this PID.
+    explicit Events(Id target = 0) : targetPid(target) {}
+    void Executable(Image image)
+    {
+      if (!targetPid || !image.size) return;
+      if (image.build.Valid()) debug.push_back({targetPid, image.base, 0, image.build});
+      images.push_back({targetPid, 3, std::move(image)});
+    }
     void Add(Provider provider, unsigned opcode, unsigned version, Tick time, std::span<const unsigned char> data);
     Trace Finish(Tick frequency, Tick lost = 0);
     bool Full() const { return full; }
@@ -20,6 +28,7 @@ namespace sampling
     struct Walk { Id pid; std::vector<Tick> frames; };
     using Key = std::pair<Tick, Id>;
 
+    Id targetPid;
     Trace trace;
     bool full = false;
     size_t addresses = 0;

@@ -1,6 +1,7 @@
 #include <Viewer/ViewerApp.h>
 #include <UiPlatformWin32/UiPlatformShell.h>
 #include <sampling/Sampling.h>
+#include <sampling/Recorder.h>
 #include <algorithm>
 #include <cmath>
 #include <format>
@@ -45,6 +46,12 @@ namespace ppv
   struct ViewerApp::NativeSamples
   {
     Trace trace;
+    bool recorder = false, recorded = false;
+    std::shared_ptr<Control> control;
+    std::vector<Target> candidates;
+    Target target;
+    std::string blocked;
+    ~NativeSamples() { if (control) control->cancel = true; }
     std::future<Trace> pending;
     Id process = Unknown, selected = 0, mode = 0, fileIndex = 0;
     Tick begin = 0, end = 0, anchor = 0;
@@ -111,7 +118,22 @@ namespace ppv
       for (const auto& hit : p.hits)
         ++bins[std::min(bins.size() - 1, size_t(double(hit.time - trace.begin) / (trace.end - trace.begin) * bins.size()))];
       Range(trace.begin, trace.end);
-      if (!rows.empty()) Select(rows[trace.demo ? 1 : 0].node);
+      if (!rows.empty())
+      {
+        Id initial = rows[trace.demo ? 1 : 0].node;
+        if (recorded)
+        {
+          Id best = 0;
+          for (const auto& row : rows)
+          {
+            const auto& item = tree.nodes[row.node];
+            if (p.points[item.point].image != Unknown && (!best || item.self > tree.nodes[best].self))
+              best = row.node;
+          }
+          if (best) initial = best;
+        }
+        Select(initial);
+      }
     }
   };
 
@@ -132,6 +154,119 @@ namespace ppv
     }
   }
 
+  void ViewerApp::OpenRecorder()
+  {
+    if (m_Session) return;
+    m_Native = std::make_shared<NativeSamples>();
+    auto& n = *m_Native;
+    n.recorder = true;
+    n.blocked = Availability();
+    if (!m_bHeadless) n.candidates = Candidates();
+    else n.notice = "Process list hidden in headless snapshots. Recording disabled.";
+    m_Ui.RequestRedraw();
+  }
+
+  bool ViewerApp::RecordingCpu() const
+  {
+    return m_Native && m_Native->recorder && m_Native->pending.valid();
+  }
+
+  void ViewerApp::DrawRecorder(const plUiRect& client)
+  {
+    auto& n = *m_Native;
+    const auto& T = m_Theme;
+    auto& b = m_Ui.GetBuilder();
+    const float w = client.width - 40;
+    b.AddRect(client, T.m_Field);
+    b.AddRect({0,0,client.width,48}, T.m_Surface);
+    Text({20,0,w-150,48}, "Samples   /   Local CPU recording", 16, T.m_Accent, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    float right = client.width - 16;
+    if (n.pending.valid())
+    {
+      auto& c = *n.control;
+      m_Ui.RequestRedraw(0.1f);
+      if (n.pending.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+      {
+        try { n.trace = n.pending.get(); }
+        catch (...) { n.trace.error = "Recorder failed. Check Windows tracing resources."; }
+        if (c.cancel && n.trace.error.empty()) n.trace = {.error = "Recording discarded."};
+        if (!n.trace.error.empty())
+        {
+          n.notice = n.trace.error;
+          n.target = {};
+          n.blocked = Availability();
+          return;
+        }
+        n.recorder = false;
+        n.recorded = true;
+        n.Choose(0);
+        return;
+      }
+      const auto phase = c.phase.load();
+      const auto elapsed = c.elapsedMs.load();
+      const char* state = c.cancel ? "Cancelling and discarding" : phase == Phase::Processing ? "Processing target stacks" :
+        c.stop ? "Stopping" : phase == Phase::Starting ? "Starting ETW" : "Recording CPU samples";
+      Text({20,78,w,36}, state, 22, T.m_Text);
+      Text({20,120,w,28}, std::format("{}    PID {}    /    {:.1f} of {} seconds", n.target.name, n.target.pid, elapsed / 1000., MaxSeconds), 15, T.m_Text);
+      b.AddRect({20,162,w,5}, T.m_Line);
+      b.AddRect({20,162,w * std::min(1.f, float(elapsed) / (1000 * MaxSeconds)),5}, T.m_Accent);
+      Text({20,184,w,30}, "System-wide ETW in memory. Only verified target samples will open. Exiting the target discards the run.", 13, T.m_Warning);
+      float x = 20;
+      if (ToolButton(x,235,"Stop and open samples",plUiButtonStyle::Primary, c.stop || c.cancel || phase != Phase::Recording)) c.stop = true;
+      if (ToolButton(x,235,"Cancel and discard",plUiButtonStyle::Secondary,c.cancel)) c.cancel = true;
+      return;
+    }
+    if (ToolButtonRight(right,10,"Close")) { m_Native.reset(); m_Ui.RequestRedraw(); return; }
+    if (ToolButtonRight(right,10,"Refresh")) { OpenRecorder(); return; }
+    Text({20,56,w,26}, "Windows x64   /   Local process   /   No SDK connection required", 15,T.m_Text);
+    Text({20,84,w,24}, n.blocked.empty() ? "Profiling privilege assigned. Windows checks ETW session access on Start. No elevation." : n.blocked,
+         13,n.blocked.empty() ? T.m_TextDim : T.m_Warning);
+    Text({20,110,w,24}, "Microsoft Learn: learn.microsoft.com/windows/win32/etw/configuring-and-starting-a-systemtraceprovider-session", 12,T.m_TextDim);
+    Text({20,140,w,24}, "Start enables system-wide CPU sampling and stack collection in memory for up to 15 seconds.", 14,T.m_Warning);
+    Text({20,165,w,24}, "Uses the assigned profiling privilege and reads the selected EXE's loaded debug headers. No ETL or upload.", 13,T.m_Text);
+    Text({20,190,w,24}, "Only stack-confirmed target samples are kept. Other samples are discarded. CPU shares are estimates.", 13,T.m_Text);
+    const bool selected = n.target.created != 0;
+    float x = 20;
+    if (ToolButton(x,228,"Start CPU sampling",plUiButtonStyle::Primary,m_bHeadless || !selected || !n.blocked.empty()))
+    {
+      try
+      {
+        n.control = std::make_shared<Control>();
+        n.pending = std::async(std::launch::async, [t=n.target,c=n.control]{ return Record(t,*c); });
+      }
+      catch (...) { n.notice = "Unable to start recorder worker."; }
+      m_Ui.RequestRedraw();
+      return;
+    }
+    Text({x+6,228,client.width-x-24,28}, selected ?
+      std::format("{}    PID {}    /    Started {:%F %T} UTC", n.target.name,n.target.pid,
+        std::chrono::sys_seconds{std::chrono::seconds{static_cast<long long>(n.target.created / 10000000) - 11644473600LL}}) :
+      "Select an authorized running Editor, Player or game below.", 13,T.m_Text);
+    Text({20,264,w,26}, n.notice.empty() ? (n.candidates.empty() ? "No local processes found. Refresh to retry." :
+      "PROCESS                                            PID       /       Scroll to browse. Selecting checks access and start time.") : n.notice,
+      13,n.notice.empty() ? T.m_TextDim : T.m_Warning);
+    const plUiRect list(20,296,w,std::max(0.f,client.height-310));
+    const int visible = int(list.height / 30);
+    Scroll(n.processScroll,int(n.candidates.size()),visible,list,m_Ui.GetInput());
+    for (int i=0; i<visible && n.processScroll+i<int(n.candidates.size()); ++i)
+    {
+      auto t = n.candidates[n.processScroll+i];
+      plUiRect row(list.x,list.y+30*i,w,29);
+      bool hover = false;
+      if (m_Ui.ButtonBehavior(m_Ui.GetId(0xCF000000ull+t.pid),row,&hover))
+      {
+        const bool ok = Identify(t);
+        n.target = ok ? t : Target{};
+        n.notice = ok ? "" : "Cannot attach. Check native x64, access and process lifetime, then refresh.";
+        m_Ui.RequestRedraw();
+      }
+      const bool chosen = t.pid == n.target.pid;
+      b.AddRect(row,hover || chosen ? T.m_Line : T.m_Surface);
+      Text({28,row.y,250,29},t.name,13,chosen ? T.m_Accent : T.m_Text);
+      Text({285,row.y,w-275,29},std::format("{}   {}",t.pid,chosen ? "Selected" : ""),13,T.m_TextDim);
+    }
+  }
+
   bool ViewerApp::NativeOpened() const
   {
     return m_Native && !m_Native->pending.valid() && m_Native->trace.error.empty();
@@ -140,6 +275,7 @@ namespace ppv
   void ViewerApp::DrawNative(const plUiRect& client)
   {
     auto& n = *m_Native;
+    if (n.recorder) { DrawRecorder(client); return; }
     auto& trace = n.trace;
     const auto& T = m_Theme;
     auto& b = m_Ui.GetBuilder();
@@ -148,7 +284,8 @@ namespace ppv
     b.AddRect(client, T.m_Field);
     b.AddRect({0, 0, width, 46}, T.m_Surface);
     Text({16, 0, 224, 46}, "Plasma Profiler   /   Samples", 15, T.m_Accent, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
-    Text({240, 0, width - 350, 46}, trace.demo ? "Synthetic CPU sample demo" : "Offline Windows ETL   /   Local files only", 13, T.m_TextDim);
+    Text({240, 0, width - 350, 46}, n.recorded ? std::format("Local CPU   /   {}   PID {}   /   Verified stacks only",n.target.name,n.target.pid) :
+      trace.demo ? "Synthetic CPU sample demo" : "Offline Windows ETL   /   Local files only", 13, T.m_TextDim);
     if (n.pending.valid())
     {
       if (!m_bHeadless && n.pending.wait_for(std::chrono::seconds(0)) != std::future_status::ready)

@@ -905,7 +905,11 @@ namespace ppv
     m_Ui.SetTooltip("Open a capture (Ctrl+O) or drop one .plprof file into this window.");
 
     if (!m_Session)
+    {
+      if (ToolButtonRight(right, by, "Sample local CPU"))
+        OpenRecorder();
       return;
+    }
 
     Session& s = *m_Session;
     const bool bConnected = s.State() == LiveState::Connected;

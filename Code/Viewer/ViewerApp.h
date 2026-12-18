@@ -102,6 +102,9 @@ namespace ppv
     struct NativeSamples;
     std::shared_ptr<NativeSamples> m_Native;
     void OpenNative(const std::string& path);
+    void OpenRecorder();
+    bool RecordingCpu() const;
+    void DrawRecorder(const plUiRect& client);
     void DrawNative(const plUiRect& client);
     bool NativeOpened() const;
 

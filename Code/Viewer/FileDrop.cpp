@@ -95,6 +95,11 @@ namespace ppv
       return;
     const auto path = std::move(*m_Drop);
     m_Drop.reset();
+    if (RecordingCpu())
+    {
+      m_MessageBox.Open("CPU recording active", "Stop or cancel CPU sampling before opening a capture.");
+      return;
+    }
     if (path.empty() || _wcsicmp(path.extension().c_str(), L".plprof") != 0)
     {
       m_MessageBox.Open("Drop one capture at a time", "Choose a single .plprof file. You can also open a capture with Ctrl+O.");
