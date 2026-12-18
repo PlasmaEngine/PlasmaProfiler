@@ -20,6 +20,7 @@ public class PlasmaProfilerViewerTarget : TargetRules
         GenerateDebugInfo = true;
 
         TargetDependencies.Add("PlasmaProfilerCapture");
+        TargetDependencies.Add("ProfilerSampling");
         TargetDependencies.Add("UiBase");
         TargetDependencies.Add("UiCore");
         TargetDependencies.Add("UiWidgets");

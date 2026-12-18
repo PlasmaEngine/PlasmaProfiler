@@ -84,6 +84,8 @@ namespace
         o.demo = true;
       else if (strcmp(a, "--no-settings") == 0)
         o.noSettings = true;
+      else if (strcmp(a, "--sample-demo") == 0)
+        o.sampleDemo = true;
       else if (strcmp(a, "--compare-demo") == 0)
         o.compareDemo = true;
       else if (a[0] != '-')
@@ -96,6 +98,13 @@ namespace
 int main(int argc, const char** argv)
 {
   const ppv::Options options = ParseCommandLine(argc, argv);
+  const auto& path = options.openPath;
+  if ((options.sampleDemo || (path.size() >= 4 && _stricmp(path.c_str() + path.size() - 4, ".etl") == 0)) &&
+      (!options.host.empty() || !options.dropPath.empty() || options.demo || options.compareDemo || (options.sampleDemo && !path.empty())))
+  {
+    std::fprintf(stderr, "Open offline samples separately from a capture or live connection.\n");
+    return 1;
+  }
 
   // micro sign and middle dot, besides the code points every PlasmaUI font has
   static const std::uint32_t kExtraCodepoints[] = {0xB5, 0xB7};
