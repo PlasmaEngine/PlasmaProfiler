@@ -100,7 +100,7 @@ namespace pprf
 
   void Writer::Write(const Hello& p)
   {
-    BeginPacket(PacketType::Hello);
+    BeginPacket(PacketType::Hello, p.capabilities ? HelloHasCapabilities : 0);
     Var(p.processId);
     String(p.appName);
     String(p.platform);
@@ -110,8 +110,10 @@ namespace pprf
     Var(p.firstFrameIndex);
     U8(p.gpuCount);
     U8(static_cast<std::uint8_t>(p.detail));
-    if (!p.producer.empty())
+    if (!p.producer.empty() || p.capabilities)
       String(p.producer);
+    if (p.capabilities)
+      U64(*p.capabilities);
     EndPacket();
   }
 
@@ -607,6 +609,8 @@ namespace pprf
           p.detail = static_cast<Detail>(r.U8());
           if (!r.error && r.Remaining() > 0)
             r.ReadString(p.producer);
+          if (header.flags & HelloHasCapabilities)
+            p.capabilities = r.U64();
           if (r.error)
             return false;
           sink.OnHello(p);
@@ -1148,7 +1152,7 @@ namespace pprf
     {
       case GpuQueue::Graphics: return "Graphics";
       case GpuQueue::Compute: return "Compute";
-      case GpuQueue::Transfer: return "Transfer";
+      case GpuQueue::Transfer: return "Copy";
       default: return "Unknown";
     }
   }

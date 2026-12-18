@@ -298,7 +298,15 @@ namespace ppv
 
     if (stats.gpu.empty())
     {
-      EmptyState(rect, "No GPU timing in these frames", "To fill this page, time the GPU work with plasma_profiler_d3d12.h or plasma_profiler_vulkan.h, or report your own timestamp queries with plp_gpu_pass. GPU timing arrives a few frames late, so the newest frames may still be waiting for it.");
+      if ((s.selFirst != 0 || s.selLast + 1 < s.FrameCount()) && !s.Whole().gpu.empty())
+      {
+        EmptyState(rect, "No GPU passes in this selection", "Other frames have GPU timings. Select a different range in the ribbon or show all frames.");
+        float bx = rect.x + rect.width * 0.5f - 65.0f;
+        if (ToolButton(bx, rect.y + rect.height * 0.42f + 68.0f, "Show all frames", plUiButtonStyle::Primary))
+          SelectFrames(0, s.FrameCount() - 1);
+      }
+      else
+        EmptyState(rect, "No GPU timing in these frames", "GPU results may arrive a few frames late. To record them, use the D3D12 or Vulkan helper, or report timestamp queries with plp_gpu_pass.");
       return;
     }
 
@@ -311,7 +319,7 @@ namespace ppv
     const float x = rect.x + kPad;
     const float w = rect.width - kPad * 2.0f;
     float y = rect.y + 12.0f;
-    Text(plUiRect(x, y, w, 18.0f), "GPU frame: " + FmtMs(total) + (s.selFirst == s.selLast ? "" : " on average") + " in " + FmtCount(stats.gpu.size()) + " passes", 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    Text(plUiRect(x, y, w, 18.0f), "GPU busy " + FmtMs(stats.gpuMs) + "   \xC2\xB7   Pass sum " + FmtMs(total) + " per frame", 13.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
     Text(plUiRect(x, y, w, 18.0f), "Budget " + FmtMs(s.BudgetMs()), 12.0f, T.m_TextFaint, plUiTextHAlign::Right);
     y += 26.0f;
     const plUiRect bar(x, y, w, 26.0f);
@@ -326,9 +334,10 @@ namespace ppv
         const plUiRect r(bx, bar.y, std::max(bw - 1.0f, 1.0f), bar.height);
         bx += bw;
         bool hovered = false;
-        if (m_Ui.ButtonBehavior(m_Ui.GetId(0x6B000000ull + row.nameId), r, &hovered))
-          SelectScope(row.nameId);
-        const bool selected = row.nameId == s.selName;
+        const auto id = (static_cast<std::uint64_t>(row.queue) << 32) | row.nameId;
+        if (m_Ui.ButtonBehavior(m_Ui.GetId(0x6B000000ull + id), r, &hovered))
+          SelectScope(row.nameId, row.queue);
+        const bool selected = s.MatchesGpu(row.nameId, row.queue);
         b.AddRect(r, selected ? T.m_Accent : hovered ? Color(118, 118, 126, 255) : NameShade(row.nameId));
         if (r.width > 44.0f)
         {
@@ -339,7 +348,7 @@ namespace ppv
           m_Ui.Label(font, plUiRect(r.x + 6.0f, r.y, r.width - 8.0f, r.height), label, 12.0f, selected ? T.m_OnAccent : T.m_Text);
         }
         if (hovered)
-          HoverCard(s.Name(row.nameId), FmtMs(row.totalMs / frameCount) + " per frame \xC2\xB7 " + FmtPct(row.totalMs / frameCount / std::max(total, 1e-9)) + " of the GPU frame");
+          HoverCard(s.Name(row.nameId), std::string(pprf::ToString(row.queue)) + "  \xC2\xB7  " + FmtMs(row.totalMs / frameCount) + " per frame", "Pass times can overlap across queues.");
       }
       const float budgetX = bar.x + static_cast<float>(s.BudgetMs() / full) * bar.width;
       b.AddRect(plUiRect(budgetX - 1.0f, bar.y, 1.0f, bar.height), T.m_Text);
@@ -349,7 +358,7 @@ namespace ppv
 
     static const plUiTableColumn kColumns[] = {
       {"PASS", 150.0f, 110.0f, plUiTextHAlign::Left, true, true},
-      {"QUEUE", 76.0f, 60.0f, plUiTextHAlign::Left, true, false},
+      {"QUEUE", 92.0f, 76.0f, plUiTextHAlign::Left, true, false},
       {"GPU TIME / FRAME", 120.0f, 80.0f, plUiTextHAlign::Right, true, false},
       {"95% BELOW", 92.0f, 70.0f, plUiTextHAlign::Right, true, false},
       {"LONGEST", 84.0f, 60.0f, plUiTextHAlign::Right, true, false},
@@ -387,7 +396,8 @@ namespace ppv
     std::uint32_t selectedRow = plUiInvalidIndex;
     for (std::uint32_t r = 0; r < m_GpuOrder.size(); ++r)
     {
-      if (stats.gpu[m_GpuOrder[r]].nameId == s.selName)
+      const auto& row = stats.gpu[m_GpuOrder[r]];
+      if (s.MatchesGpu(row.nameId, row.queue))
         selectedRow = r;
     }
     SyncSelection(m_GpuTable, selectedRow);
@@ -400,7 +410,7 @@ namespace ppv
         switch (col)
         {
           case 0: ctx.Text(SV(s.Name(row.nameId))); break;
-          case 1: ctx.TextDim(pprf::ToString(row.queue)); break;
+          case 1: ctx.Text(pprf::ToString(row.queue)); break;
           case 2: ctx.Text(SV(FmtMs(row.totalMs / frameCount))); break;
           case 3: ctx.Text(SV(FmtMs(row.p95Ms))); break;
           case 4: ctx.TextDim(SV(FmtMs(row.maxMs))); break;
@@ -414,7 +424,13 @@ namespace ppv
     if (result.m_bSelectionChanged)
     {
       const std::uint32_t picked = FirstSelected(m_GpuTable);
-      SelectScope(picked < m_GpuOrder.size() ? stats.gpu[m_GpuOrder[picked]].nameId : 0);
+      if (picked < m_GpuOrder.size())
+      {
+        const auto& row = stats.gpu[m_GpuOrder[picked]];
+        SelectScope(row.nameId, row.queue);
+      }
+      else
+        SelectScope(0);
     }
   }
 
@@ -807,7 +823,7 @@ namespace ppv
       {
         SelectFrames(hitches[picked].slot, hitches[picked].slot);
         if (hitches[picked].culprits[0].nameId != 0)
-          s.selName = hitches[picked].culprits[0].nameId;
+          SelectScope(hitches[picked].culprits[0].nameId);
         if (result.m_uiActivatedRow != plUiInvalidIndex)
           m_Page = Page::Timeline;
       }
@@ -842,7 +858,7 @@ namespace ppv
 
     // while connected, the application can be asked to hunt
     float right = rect.x + rect.width - kPad;
-    const std::string whyLeaks = connected ? s.WhyUnsupported(LiveControl::Leaks) : std::string();
+    const std::string whyLeaks = connected ? s.WhyUnsupported(LiveControl::LeakCycle) : std::string();
     if (connected)
     {
       const float top = rect.y + 10.0f;
@@ -855,12 +871,13 @@ namespace ppv
       m_Ui.SetTooltip("The application repeats play and stop and reports what grew every time.");
       ExplainDisabled(LastToolButtonRight(before, right, top), "LeakCycleWhy", whyLeaks);
       const float beforeMark = right;
-      if (ToolButtonRight(right, top, "Mark", plUiButtonStyle::Secondary, !whyLeaks.empty()))
+      const std::string whyMark = s.WhyUnsupported(LiveControl::LeakMark);
+      if (ToolButtonRight(right, top, "Mark", plUiButtonStyle::Secondary, !whyMark.empty()))
       {
         s.LeakMark("Mark");
         Toast("Marked. What is allocated now is the baseline for the next report.");
       }
-      ExplainDisabled(LastToolButtonRight(beforeMark, right, top), "LeakMarkWhy", whyLeaks);
+      ExplainDisabled(LastToolButtonRight(beforeMark, right, top), "LeakMarkWhy", whyMark);
     }
 
     if (s.cap.GetLeakReports().empty())

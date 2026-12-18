@@ -51,7 +51,9 @@ typedef enum plp_thread_kind
   PLP_THREAD_MAIN = 0,
   PLP_THREAD_WORKER = 1,
   PLP_THREAD_LOADING = 2,
-  PLP_THREAD_OTHER = 3
+  PLP_THREAD_OTHER = 3,
+  PLP_THREAD_EDITOR = 4, /* both use the Other bit in subscription filters */
+  PLP_THREAD_GPU = 5
 } plp_thread_kind;
 
 typedef enum plp_marker_category

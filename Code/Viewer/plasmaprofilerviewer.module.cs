@@ -27,6 +27,8 @@ public class PlasmaProfilerViewerModule : ModuleRules
         PrivateDependencies.Add("UiPlatformWin32Module");
         PrivateDependencies.Add("UiFontFreeTypeModule");
         PrivateDependencies.Add("UiAppModule");
+        PublicSystemLibraries.Add("comctl32");
+        PublicSystemLibraries.Add("shell32");
 
         PlasmaProfilerRules.ApplyCommonSettings(this);
     }

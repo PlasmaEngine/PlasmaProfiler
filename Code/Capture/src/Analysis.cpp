@@ -654,7 +654,7 @@ namespace pprf
           if (pass.flags & GpuPassFlags::NoGpuTiming)
             continue;
 
-          const std::uint64_t lane = gpuLaneBase + p.gpuIndex * 4u + static_cast<std::uint64_t>(pass.queue);
+          const std::uint64_t lane = gpuLaneBase + p.gpuIndex * 256u + static_cast<std::uint64_t>(pass.queue);
           if (namedGpuLanes.insert(lane).second)
             event("{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":" + std::to_string(pid) + ",\"tid\":" + std::to_string(lane) + ",\"args\":{\"name\":\"GPU " + std::to_string(p.gpuIndex) + " " + ToString(pass.queue) + "\"}}");
 

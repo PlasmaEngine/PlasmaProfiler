@@ -120,6 +120,7 @@ TEST(SdkWritesCaptureFile)
   }
 
   CHECK_EQ(capture->GetHello().appName, "SdkTest");
+  CHECK(capture->GetHello().capabilities == 0x1700000ffeull);
   CHECK(capture->HasGoodbye());
 
   // frame 1 starts at plp_init, then one frame per PLP_FRAME; shutdown sends the pending and the current frame
@@ -353,6 +354,7 @@ TEST(SdkStreamsLiveOverTcp)
   CHECK(ok);
   CHECK(capture.HasHello());
   CHECK_EQ(capture.GetHello().appName, "LiveTest");
+  CHECK(capture.GetHello().capabilities == 0x1700000ffeull);
   CHECK(capture.GetFrames().size() >= 15);
   CHECK(Find(AggregateScopes(capture), "Physics") != nullptr);
 
@@ -798,7 +800,8 @@ TEST(SdkGpuPassesFromOwnTimer)
   }
 
   const FrameRecord* last = capture->FindFrame(current);
-  CHECK(last != nullptr && FindPass(*capture, *last, "Upload") != nullptr);
+  const GpuPass* upload = last ? FindPass(*capture, *last, "Upload") : nullptr;
+  CHECK(upload && upload->queue == GpuQueue::Transfer);
 
   const std::vector<ScopeStats> gpu = AggregateGpu(*capture);
   CHECK(Find(gpu, "Shadows") && Find(gpu, "Lighting") && Find(gpu, "Simulate") && Find(gpu, "Upload"));

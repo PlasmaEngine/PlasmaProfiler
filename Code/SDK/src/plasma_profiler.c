@@ -648,7 +648,8 @@ static plp_thread* plp_get_thread(void)
 
 static void plp_encode_hello(plp_buffer* b, uint64_t first_frame, uint8_t detail)
 {
-  const size_t p = plp_begin_packet(b, PPRF_HELLO, 0);
+  /* Hello flag 1 adds a little-endian capability mask after the producer. */
+  const size_t p = plp_begin_packet(b, PPRF_HELLO, 1);
   plp_var(b, plp_process_id());
   plp_str(b, g.app_name);
   plp_str(b, g.platform);
@@ -659,6 +660,9 @@ static void plp_encode_hello(plp_buffer* b, uint64_t first_frame, uint8_t detail
   plp_u8(b, 0); /* GPU count */
   plp_u8(b, detail);
   plp_str(b, "PlasmaProfilerSdk " PLP_SDK_VERSION_STRING); /* producer: optional trailing field, older readers skip it */
+  plp_u32(b, (1u << (PPRF_HITCH + 1)) - 2u); /* Hello through Hitch, IDs 1..11 */
+  plp_u32(b, (1u << (PPRF_SUBSCRIBE - 64)) | (1u << (PPRF_UNSUBSCRIBE - 64)) |
+             (1u << (PPRF_SET_THRESHOLD - 64)) | (1u << (PPRF_BOOKMARK - 64)));
   plp_end_packet(b, p);
 }
 

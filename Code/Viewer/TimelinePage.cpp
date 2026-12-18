@@ -78,7 +78,7 @@ namespace ppv
       m_uiTlFitFirst = s.selFirst;
       m_uiTlFitLast = s.selLast;
       const double lastSpan = s.selFirst == s.selLast ? static_cast<double>(std::max<std::uint32_t>(frames[s.selLast].frame.cpuUs, 100)) : static_cast<double>(s.FrameSpanUs(s.selLast));
-      const double total = static_cast<double>(s.FrameBeginUs(s.selLast)) - baseUs + lastSpan;
+      const double total = std::max(lastSpan, static_cast<double>(s.FrameBeginUs(s.selLast)) - baseUs + lastSpan);
       m_fTlStartUs = -total * 0.02;
       m_fTlSpanUs = total * 1.04;
     }
@@ -173,7 +173,7 @@ namespace ppv
           block.slot = slot;
           block.pass = &pass;
           block.index = static_cast<std::uint32_t>(i);
-          block.queue = static_cast<int>(pass.queue) % 3;
+          block.queue = static_cast<int>(pass.queue);
           block.begin = frameBegin + pass.beginDeltaUs;
           block.end = block.begin + pass.durationUs;
           gpuBlocks.push_back(block);
@@ -190,7 +190,7 @@ namespace ppv
         return a.end > b.end;
       });
 
-    int gpuRows[3] = {};
+    int gpuRows[256] = {}; // Preserve unfamiliar queue IDs instead of aliasing known queues.
     {
       // the times are whole microseconds, so a child may end up to 1 µs after its parent
       constexpr double kNestSlackUs = 1.0;
@@ -213,7 +213,7 @@ namespace ppv
       }
     }
 
-    for (int q = 0; q < 3; ++q)
+    for (int q = 0; q < 256; ++q)
     {
       if (gpuRows[q] == 0)
         continue;
@@ -222,6 +222,8 @@ namespace ppv
       lane.queue = static_cast<pprf::GpuQueue>(q);
       lane.threadId = 0xFFFF0000ull + static_cast<std::uint64_t>(q);
       lane.label = std::string("GPU ") + pprf::ToString(lane.queue);
+      if (q > static_cast<int>(pprf::GpuQueue::Transfer))
+        lane.label += " " + std::to_string(q);
       lane.rows = gpuRows[q];
       lane.folded = m_TlFolded.count(lane.threadId) != 0;
       lanes.push_back(lane);
@@ -376,7 +378,7 @@ namespace ppv
           }
 
           const plUiRect r(x0, laneTop + static_cast<float>(depth) * kRowHeight, w, kRowHeight);
-          const bool selectedName = sc.nameId == s.selName && s.selName != 0;
+          const bool selectedName = !s.selQueue && sc.nameId == s.selName && s.selName != 0;
           const bool selectedInstance = !m_SelInstance.gpu && m_SelInstance.slot == slot && m_SelInstance.threadId == p.threadId && m_SelInstance.index == i;
           const bool straddle = (sc.flags & pprf::ScopeFlags::Straddle) != 0;
 
@@ -438,7 +440,7 @@ namespace ppv
       }
 
       const plUiRect r(x0, area.y + lane.y + kLaneHeader - m_fTlScrollY + static_cast<float>(depth) * kRowHeight, w, kRowHeight);
-      const bool selectedName = pass.nameId == s.selName && s.selName != 0;
+      const bool selectedName = s.MatchesGpu(pass.nameId, pass.queue) && s.selName != 0;
       const bool selectedInstance = m_SelInstance.gpu && m_SelInstance.slot == block.slot && m_SelInstance.index == block.index && m_SelInstance.threadId == lane.threadId;
       Color fill = selectedName && m_uiTlShade == 0 ? T.m_Accent : NameShade(pass.nameId);
       const bool hovered = mouseInArea && mouse.x >= r.x && mouse.x < r.x + r.width && mouse.y >= r.y && mouse.y < r.y + r.height;
@@ -512,6 +514,7 @@ namespace ppv
         m_TlPressInstance.threadId = hit.laneId;
         m_TlPressInstance.index = hit.index;
         m_TlPressInstance.gpu = hit.pass != nullptr;
+        m_TlPressQueue = hit.pass ? std::optional(hit.pass->queue) : std::nullopt;
       }
       if (input.m_uiClickCount == 2 && hit.valid)
       {
@@ -537,7 +540,7 @@ namespace ppv
     {
       if (m_TlPressInstance.IsValid())
       {
-        s.selName = m_uiTlPressName;
+        SelectScope(m_uiTlPressName, m_TlPressQueue);
         m_SelInstance = m_TlPressInstance;
         s.follow = false;
       }
@@ -582,7 +585,7 @@ namespace ppv
         if (hit.pass->dispatches > 0)
           line2 += " \xC2\xB7 " + FmtCount(hit.pass->dispatches) + " dispatches";
         line2 += " \xC2\xB7 recorded on the CPU in " + FmtMs(hit.pass->cpuRecordUs / 1000.0);
-        HoverCard(s.Name(hit.pass->nameId), FmtMs(hit.pass->durationUs / 1000.0) + " on the GPU", line2);
+        HoverCard(s.Name(hit.pass->nameId), FmtMs(hit.pass->durationUs / 1000.0) + " on GPU " + pprf::ToString(hit.pass->queue), line2);
       }
     }
   }

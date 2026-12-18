@@ -4,6 +4,7 @@
 #include <pprf/Codec.h>
 
 #include <algorithm>
+#include <fstream>
 
 using namespace pprf;
 
@@ -271,6 +272,153 @@ TEST(HelloProducerIsOptional)
   CHECK(with.Feed(bytes).Ok());
   CHECK_EQ(with.GetHello().producer, "PlasmaProfilerSdk 0.2.0");
   CHECK(with.GetHello().detail == Detail::Frame);
+}
+
+TEST(GoldenCapabilities)
+{
+  // Header flag 1, empty producer, Frame + Gpu + Subscribe + Bookmark, little endian.
+  auto golden = GoldenHello;
+  golden[2] = 1;
+  golden[4] = 32;
+  golden.insert(golden.end(), {0, 0xa0, 0, 0, 0, 0x11, 0, 0, 0});
+  Hello hello = MakeGoldenHello();
+  hello.capabilities = Capability(PacketType::Frame) | Capability(PacketType::Gpu)
+    | Capability(PacketType::Subscribe) | Capability(PacketType::Bookmark);
+  std::vector<std::uint8_t> bytes;
+  Writer(bytes).Write(hello);
+  CHECK(bytes == golden);
+  Capture c;
+  CHECK(c.Feed(GoldenHello).Ok());
+  CHECK(!c.GetHello().capabilities);
+  CHECK(c.Feed(golden).Ok());
+  CHECK(c.GetHello().capabilities == hello.capabilities);
+  bytes.clear();
+  hello.capabilities = 0;
+  Writer(bytes).Write(hello);
+  CHECK(c.Feed(bytes).Ok());
+  CHECK(c.GetHello().capabilities == 0);
+  golden.pop_back();
+  --golden[4];
+  CHECK(c.Feed(golden).error == DecodeError::Malformed);
+}
+
+TEST(GoldenFileEnvelopes)
+{
+  const std::vector<std::uint8_t> v2 = {'P','P','R','F', 2,0,0,0};
+  const std::vector<std::uint8_t> v3 = {'P','P','R','F', 3,0,0,0, 0,0,0,0, 47,0,0,0};
+  const auto path = std::filesystem::temp_directory_path() / "pprf-golden.plprof";
+  // Fixed zstd frame with one raw block and a content checksum. Readers must
+  // accept it even if a newer encoder chooses a different block representation.
+  const std::vector<std::uint8_t> zstd = {'P','P','R','F',3,0,0,0,1,0,0,0,47,0,0,0,40,181,47,253,36,47,121,1,0};
+  const std::vector<std::uint8_t> checksum = {141,106,221,121};
+  const auto compressed = Concat({&zstd, &GoldenHello, &GoldenFrame, &checksum});
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(compressed.data()), compressed.size());
+  auto legacy = Capture::Load(path);
+  CHECK(legacy && legacy->FindFrame(1) && legacy->FindFrame(1)->frame.cpuUs == 16667);
+  for (auto header : {v2, v3})
+  {
+    const auto golden = Concat({&header, &GoldenHello, &GoldenFrame});
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(golden.data()), golden.size());
+    auto c = Capture::Load(path);
+    CHECK(c && c->FindFrame(1) && c->FindFrame(1)->frame.cpuUs == 16667);
+    if (!c)
+      continue;
+    CHECK(c->Save(path, nullptr, header == v2 ? FileFormat::V2 : FileFormat::V3));
+    std::ifstream file(path, std::ios::binary);
+    const std::vector<std::uint8_t> actual(std::istreambuf_iterator<char>(file), {});
+    CHECK(actual == golden);
+  }
+  std::filesystem::remove(path);
+}
+
+TEST(CompressedCaptureRoundTrip)
+{
+  const auto folder = std::filesystem::temp_directory_path();
+  const auto path = folder / "pprf-compressed.plprof";
+  const auto copy = folder / "pprf-restored.plprof";
+  Capture c;
+  c.OnHello(MakeGoldenHello());
+  const StringEntry sparse[] = {{0xffffffffu, "Sparse ID"}, {1, "Shared"}};
+  c.OnStrings(sparse);
+  c.OnFrame(Frame{2, 100, 3000});
+  auto gpu = MakeGoldenGpu();
+  gpu.passes.push_back({1, 0, GpuQueue::Transfer, 300, 10});
+  c.OnGpu(gpu);
+  std::string error;
+  CHECK(c.Save(path, &error, FileFormat::V3Zstd));
+  CHECK(Capture::Repack(path, copy, FileFormat::V3, &error));
+  for (const auto& file : {path, copy})
+  {
+    auto opened = Capture::Load(file, &error);
+    CHECK(opened && opened->FindFrame(2));
+    if (!opened)
+      continue;
+    CHECK_EQ(opened->GetString(0xffffffffu), "Sparse ID");
+    std::vector<std::uint8_t> before, after;
+    c.Encode(before);
+    opened->Encode(after);
+    CHECK(before == after);
+  }
+  CHECK(!Capture::Repack(path, path, FileFormat::V2, &error));
+  std::ifstream file(path, std::ios::binary);
+  const std::vector<std::uint8_t> valid(std::istreambuf_iterator<char>(file), {});
+  file.close();
+  CHECK(valid.size() > 21);
+  if (valid.size() <= 21)
+    return;
+  const std::vector<std::uint8_t> prefix = {'P','P','R','F',3,0,0,0,1,0,0,0};
+  CHECK(std::equal(prefix.begin(), prefix.end(), valid.begin()));
+  const auto reject = [&](std::vector<std::uint8_t> bytes) {
+    std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    error.clear();
+    CHECK(!Capture::Load(path, &error));
+    CHECK(!error.empty());
+  };
+  for (auto offset : {0u, 4u, 8u, 12u, 15u, 16u, 20u})
+  {
+    auto bad = valid;
+    bad[offset] ^= offset == 15 ? 0x80 : 4;
+    reject(bad);
+  }
+  auto bad = valid;
+  bad.back() ^= 1;
+  reject(bad);
+  bad.pop_back();
+  reject(bad);
+  bad = valid;
+  bad.push_back(0);
+  reject(bad);
+  bad = valid;
+  bad.insert(bad.end(), valid.begin() + 16, valid.end());
+  reject(bad);
+  reject({valid.begin(), valid.begin() + 15});
+  std::filesystem::remove(path);
+  std::filesystem::remove(copy);
+}
+
+TEST(RepackPreservesUnknownPacketsAndRejectsMalformedInput)
+{
+  const auto dir = std::filesystem::temp_directory_path();
+  const auto path = dir / "pprf-extension.plprof";
+  const auto packed = dir / "pprf-extension-packed.plprof";
+  const auto restored = dir / "pprf-extension-restored.plprof";
+  const std::vector<std::uint8_t> header = {'P','P','R','F',2,0,0,0};
+  const std::vector<std::uint8_t> extension = {53,2,0,0,2,0,0,0,123,234};
+  auto raw = Concat({&header, &GoldenHello, &extension, &GoldenFrame});
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(raw.data()), raw.size());
+  CHECK(Capture::Repack(path, packed, FileFormat::V3Zstd));
+  CHECK(Capture::Repack(packed, restored, FileFormat::V2));
+  raw.pop_back();
+  std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(raw.data()), raw.size());
+  std::string error;
+  CHECK(!Capture::Repack(path, restored, FileFormat::V3, &error));
+  CHECK(!error.empty());
+  std::ifstream file(restored, std::ios::binary);
+  const std::vector<std::uint8_t> actual(std::istreambuf_iterator<char>(file), {});
+  file.close();
+  CHECK(actual == Concat({&header, &GoldenHello, &extension, &GoldenFrame}));
+  for (const auto& p : {path, packed, restored})
+    std::filesystem::remove(p);
 }
 
 TEST(GoldenVectorsDecode)

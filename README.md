@@ -13,6 +13,7 @@ Plasma Profiler is independent of PlasmaEngine2: it has its own codebase, releas
 | `Code/Tools/PlasmaProfilerCli` | `plasmaprof`, the headless capture tool |
 | `Code/Viewer` | `PlasmaProfiler`, the desktop viewer: opens `.plprof` captures and connects to a running application |
 | `External/PlasmaUI` | PlasmaUI, the UI library the viewer is built on (git submodule) |
+| `External/zstd` | Pinned zstd sources built by PlasmaBuild for the capture library, CLI, viewer and tests |
 | `Code/Samples/SdkSample` | a plain C program instrumented with the SDK, with memory categories and a simulated GPU |
 | `Code/Samples/GpuSampleD3D12` | a plain Direct3D 12 app timed with `plasma_profiler_d3d12.h`: two graphics passes, async compute and a copy queue |
 | `Code/Samples/GpuSampleVulkan` | the same scene in Vulkan, offscreen, timed with `plasma_profiler_vulkan.h`; needs the [Vulkan SDK](https://vulkan.lunarg.com) (`VULKAN_SDK`), and is skipped with the reason without it |
@@ -20,7 +21,7 @@ Plasma Profiler is independent of PlasmaEngine2: it has its own codebase, releas
 
 ## Building
 
-Requires [PlasmaBuild](https://github.com/PlasmaEngine/PlasmaBuild) on `PATH` and MSVC with C++20 (Windows 10/11 SDK). The viewer also needs the PlasmaUI submodule: clone with `--recurse-submodules`, or run `git submodule update --init` afterwards.
+Requires [PlasmaBuild](https://github.com/PlasmaEngine/PlasmaBuild) on `PATH` and MSVC with C++20 (Windows 10/11 SDK). Clone with `--recurse-submodules` or run `git submodule update --init`. The capture library requires `External/zstd` and the viewer also needs PlasmaUI. The C SDK remains independent of both.
 
 ```powershell
 plasmabuild build PlasmaProfilerCli
@@ -33,7 +34,8 @@ Binaries/Windows_Development/CaptureTest.exe
 To build and check everything in one go, run `Tools/verify.ps1`. It builds every target, runs `CaptureTest`, runs `SdkSample` and every `plasmaprof` command on its capture, runs the GPU samples and checks that their queues overlap, takes viewer snapshots of every page, checks that Stop capture stops a live application from sending, and under WSL (when it is installed) compiles the SDK at `-std=c99 -Wall -Wextra -pedantic -Werror` and builds and runs `GpuSampleVulkan` with gcc and clang. It ends with one pass/fail summary and exits with 1 when a step failed; logs and snapshots go to `Output/Verify`.
 
 ```powershell
-powershell -NoProfile -File Tools/verify.ps1 [-PlasmaBuild <plasmabuild.exe>] [-SkipBuild] [-SkipLinux] [-Distro <wsl distribution>]
+powershell -NoProfile -File Tools/verify.ps1 [-PlasmaBuild <plasmabuild.exe>] [-Configuration Development|Release] [-SkipBuild] [-SkipLinux] [-Distro <wsl distribution>]
+powershell -NoProfile -File Tools/benchmark-capture.ps1 -Capture <capture.plprof> [-Configuration Development|Release]
 ```
 
 `CaptureTest` also reads captures from another PPRF producer, such as PlasmaEngine2, when `PPRF_EXTERNAL_CAPTURES` lists their paths (separated by `;`). Keep such captures out of the repository.
@@ -122,6 +124,8 @@ PlasmaProfiler [capture.plprof] [--demo] [--connect host[:port]]
 - **Pages**: timeline (threads and GPU queues), scopes (list and call tree), GPU passes, counters, samples (hot functions and hot objects), markers, hitches, memory, leaks, and compare against a baseline capture.
 - **Live**: choose the detail level, pause the view while the capture goes on, add bookmarks, and stop capturing. Stopping keeps everything received so far on screen and stops the viewer's memory from growing; start again at any time.
 - `Ctrl+K` searches every command.
+- Drop one `.plprof` file or press `Ctrl+O`. Close a live session before dropping a capture. A failed import keeps the current capture open.
+- `Ctrl+S` writes v2. `Ctrl+Shift+S` saves a smaller, checksummed zstd capture for v3 readers. Both commands save the viewer's decoded model. Use CLI repack to preserve original packet order and unknown extensions.
 
 For automated checks the viewer draws one frame without a window: `--snapshot <out.bmp>` together with `--size WxH`, `--page 0-9`, `--select first[-last]`, `--scope <name>`, `--click x,y` and `--drag x0,y0,x1,y1`.
 
@@ -129,6 +133,7 @@ For automated checks the viewer draws one frame without a window: `--snapshot <o
 
 ```text
 plasmaprof info <capture.plprof>
+plasmaprof repack <input.plprof> <output.plprof> <v2|v3|zstd>
 plasmaprof digest <capture.plprof> [-o <out.md>] [--top <n>]
 plasmaprof diff <base.plprof> <test.plprof> [-o <out.md>] [--fail-pct <percent>] [--min-delta-ms <ms>]
 plasmaprof export-chrome <capture.plprof> <out.json>
@@ -136,3 +141,5 @@ plasmaprof export-csv <capture.plprof> <out.csv>
 ```
 
 `diff --fail-pct` exits with code 1 when the p95 frame time or any scope regressed by more than the given percentage, for CI gates.
+
+`repack` validates the packet stream and changes only the file envelope. Use distinct paths. Format `v3` is raw and `zstd` is compressed v3. Both support up to 512 MiB of decoded packets. SDK recordings and default saves remain raw v2. All three formats and TCP carry version 2 packets. The [file and Hello contract](Documentation/pprf-v3.html) describes the extensions and limits.

@@ -98,13 +98,13 @@ namespace ppv
     };
 
     const std::string rangeText = s.selFirst == s.selLast ? "frame " + FmtCount(s.Frames()[s.selFirst].frame.frameIndex) : FmtCount(s.SelectedFrames()) + " frames";
-    const ScopeRow* row = s.selName != 0 ? stats.Find(s.selName) : nullptr;
+    const ScopeRow* row = s.selName != 0 && !s.selQueue ? stats.Find(s.selName) : nullptr;
     const GpuRow* gpuRow = nullptr;
     if (s.selName != 0 && row == nullptr)
     {
       for (const GpuRow& g : stats.gpu)
       {
-        if (g.nameId == s.selName)
+        if (s.MatchesGpu(g.nameId, g.queue))
           gpuRow = &g;
       }
     }
@@ -392,7 +392,7 @@ namespace ppv
         if (c.slot < s.selFirst || c.slot > s.selLast || result.m_uiActivatedRow != plUiInvalidIndex)
           s.Select(c.slot, c.slot);
         s.follow = false;
-        s.selName = nameId;
+        SelectScope(nameId);
         m_SelInstance.slot = c.slot;
         m_SelInstance.threadId = c.threadId;
         m_SelInstance.index = c.index;

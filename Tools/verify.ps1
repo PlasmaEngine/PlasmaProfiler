@@ -28,7 +28,10 @@
   powershell -NoProfile -File <BuildWrapper> -Exe <PlasmaBuild> build <Target>.
 
 .PARAMETER SkipBuild
-  Use the binaries already in Binaries/Windows_Development.
+  Use the binaries already built for Configuration.
+
+.PARAMETER Configuration
+  PlasmaBuild configuration. Defaults to Development.
 
 .PARAMETER SkipLinux
   Skip the strict C99 check under WSL.
@@ -42,6 +45,7 @@
 param(
   [string]$PlasmaBuild = "",
   [string]$BuildWrapper = "",
+  [ValidateSet('Development','Release')][string]$Configuration = 'Development',
   [switch]$SkipBuild,
   [switch]$SkipLinux,
   [string]$Distro = ""
@@ -49,7 +53,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$Bin = Join-Path $Root 'Binaries\Windows_Development'
+$Bin = Join-Path $Root "Binaries\Windows_$Configuration"
 $Out = Join-Path $Root 'Output\Verify'
 $Run = Join-Path $Out 'run'
 $Targets = @('PlasmaProfilerSdk', 'PlasmaProfilerCapture', 'PlasmaProfilerCli', 'SdkSample', 'GpuSampleD3D12', 'GpuSampleVulkan', 'CaptureTest', 'PlasmaProfilerViewer')
@@ -162,8 +166,10 @@ else
     {
       $t0 = Get-Date
       $log = Join-Path $Out "build-$target.log"
-      if ($BuildWrapper -ne '') { $code = Invoke-Logged 'powershell.exe' @('-NoProfile', '-File', $BuildWrapper, '-Exe', $pb, 'build', $target) $log $Root 3600 }
-      else { $code = Invoke-Logged $pb @('build', $target) $log $Root 3600 }
+      $buildArgs = @('build', $target)
+      if ($Configuration -ne 'Development') { $buildArgs += @('-c', $Configuration) }
+      if ($BuildWrapper -ne '') { $code = Invoke-Logged 'powershell.exe' (@('-NoProfile', '-File', $BuildWrapper, '-Exe', $pb) + $buildArgs) $log $Root 3600 }
+      else { $code = Invoke-Logged $pb $buildArgs $log $Root 3600 }
       $text = Read-Log $log
 
       # the log decides: an exit code of 0 is not enough on its own
@@ -252,6 +258,10 @@ foreach ($g in $gpuRuns)
   if ($text -match '\((\d+) frames') { $frames = [int]$Matches[1] }
   $null = Invoke-Logged $cli @('info', (Split-Path $plprof -Leaf)) (Join-Path $Out "$($g.Dir)-info.log") $dir 120
   $counts = Get-PacketCounts (Join-Path $Out "$($g.Dir)-info.log")
+  $queueInfo = Read-Log (Join-Path $Out "$($g.Dir)-info.log")
+  $missingQueues = @('Graphics','Compute','Copy') | Where-Object { $queueInfo -notmatch "GPU ${_}: [1-9][0-9]* passes" }
+  if ($missingQueues) { Add-Result "$($g.Name) queues" 'FAIL' "Missing: $missingQueues" 0 }
+  else { Add-Result "$($g.Name) queues" 'PASS' 'Graphics, Compute, Copy' 0 }
   $null = Invoke-Logged $cli @('digest', (Split-Path $plprof -Leaf), '-o', 'digest.md') (Join-Path $Out "$($g.Dir)-digest.log") $dir 120
   $overlap = Get-GpuOverlap (Join-Path $dir 'digest.md')
   $gpu = 0 + $counts['Gpu']
@@ -291,8 +301,31 @@ foreach ($c in $commands)
 
 # ---- 6. viewer snapshots ----
 
+foreach ($format in 'v3','zstd')
+{
+  $t0 = Get-Date
+  $file = "sample-$format.plprof"
+  $restored = "restored-$format.plprof"
+  $code = Invoke-Logged $cli @('repack','SdkSample.plprof',$file,$format) (Join-Path $Out "repack-$format.log") $Run
+  if (!$code) { $code = Invoke-Logged $cli @('repack',$file,$restored,'v2') (Join-Path $Out "restore-$format.log") $Run }
+  if (!$code -and (Get-FileHash $capture).Hash -eq (Get-FileHash (Join-Path $Run $restored)).Hash)
+  { Add-Result "repack $format" 'PASS' 'Restored v2 byte for byte' ((Get-Date) - $t0).TotalSeconds }
+  else { Add-Result "repack $format" 'FAIL' 'Round trip failed' ((Get-Date) - $t0).TotalSeconds }
+}
+
 $viewer = Join-Path $Bin 'PlasmaProfiler.exe'
+$t0 = Get-Date
+Set-Content -LiteralPath (Join-Path $Run 'invalid.plprof') -Value 'invalid capture'
+$log = Join-Path $Out 'viewer-invalid-drop.log'
+$code = Invoke-Logged $viewer @('SdkSample.plprof','--drop','invalid.plprof','--snapshot','invalid-drop.bmp') $log $Run 120
+if ($code -eq 1 -and (Read-Log $log) -match 'Previous capture retained: SdkSample\.plprof')
+{ Add-Result 'invalid drop' 'PASS' 'Previous session retained' ((Get-Date) - $t0).TotalSeconds }
+else { Add-Result 'invalid drop' 'FAIL' "exit $code" ((Get-Date) - $t0).TotalSeconds }
 $shots = @()
+foreach ($file in 'SdkSample.plprof','sample-v3.plprof','sample-zstd.plprof')
+{
+  $shots += @{ Name = "drop $file"; Args = @('--drop', $file, '--snapshot', "$file.bmp"); File = "$file.bmp" }
+}
 for ($page = 0; $page -lt $PageNames.Count; ++$page)
 {
   $shots += @{ Name = "page $page $($PageNames[$page])"; Args = @('SdkSample.plprof', '--page', "$page", '--snapshot', "page-$page.bmp"); File = "page-$page.bmp" }

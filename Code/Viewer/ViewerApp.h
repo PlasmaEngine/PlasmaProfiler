@@ -38,9 +38,11 @@ namespace ppv
   {
     std::string snapshotPath; ///< render one frame offscreen to this .bmp and exit
     std::string openPath;
+    std::string dropPath;     ///< snapshot test of the Win32 drop handler
     std::string scope;        ///< select this scope name
     std::string host;         ///< connect to this address on start
     bool demo = false;
+    bool noSettings = false; ///< isolated desktop smoke runs
     bool compareDemo = false; ///< also load a second demo capture as the baseline
     std::uint32_t page = 0;
     std::int32_t selFirst = -1;
@@ -89,6 +91,7 @@ namespace ppv
     void Initialize(const Options& options);
     int RunInteractive();
     int RunSnapshot(const Options& options);
+    void QueueDrop(std::filesystem::path path);
 
   private:
     // --- ViewerApp.cpp: frame, chrome, commands ---
@@ -102,10 +105,13 @@ namespace ppv
     void SetSession(std::unique_ptr<Session> session);
     void OpenFileDialog(bool bBaseline);
     void OpenFile(const std::string& path, bool bBaseline);
-    void SaveFileDialog();
+    void EnableDrops(bool enable);
+    bool TestDrop(const std::filesystem::path& path);
+    void ProcessDrop();
+    void SaveFileDialog(bool compressed = false);
     void ConnectTo(const std::string& address);
     void CloseSession();
-    void SelectScope(std::uint32_t nameId);
+    void SelectScope(std::uint32_t nameId, std::optional<pprf::GpuQueue> queue = {});
     void SelectFrames(std::size_t first, std::size_t last);
     void Toast(const std::string& text, plUiToastKind kind = plUiToastKind::Info);
     void AddRecent(const std::string& path);
@@ -177,6 +183,7 @@ namespace ppv
     Page m_Page = Page::Timeline;
     float m_fInspectorWidth = 340.0f;
     std::vector<std::string> m_Recent;
+    std::optional<std::filesystem::path> m_Drop;
 
     // hover card, drawn at the end of the frame
     bool m_bHoverCard = false;
@@ -217,6 +224,7 @@ namespace ppv
     } m_SelInstance;
     Instance m_TlPressInstance;        ///< what the mouse went down on in the timeline; nothing is hovered while it is held
     std::uint32_t m_uiTlPressName = 0;
+    std::optional<pprf::GpuQueue> m_TlPressQueue;
 
     // inspector
     std::uint32_t m_uiInspectorTab = 0;

@@ -19,6 +19,8 @@ namespace
       const char* a = argv[i];
       if (bHasValue && strcmp(a, "--snapshot") == 0)
         o.snapshotPath = argv[++i];
+      else if (bHasValue && strcmp(a, "--drop") == 0)
+        o.dropPath = argv[++i];
       else if (bHasValue && strcmp(a, "--size") == 0)
       {
         int w = 0, h = 0;
@@ -80,6 +82,8 @@ namespace
         o.stopCapture = true;
       else if (strcmp(a, "--demo") == 0)
         o.demo = true;
+      else if (strcmp(a, "--no-settings") == 0)
+        o.noSettings = true;
       else if (strcmp(a, "--compare-demo") == 0)
         o.compareDemo = true;
       else if (a[0] != '-')
@@ -100,7 +104,8 @@ int main(int argc, const char** argv)
   desc.m_sTitle = "Plasma Profiler";
   desc.m_Size = plUiSizeU32(1440, 900);
   desc.m_MinSize = plUiSizeU32(1024, 640);
-  desc.m_sAppName = "PlasmaProfiler";
+  if (!options.noSettings && options.snapshotPath.empty())
+    desc.m_sAppName = "PlasmaProfiler";
   desc.m_bHeadless = !options.snapshotPath.empty();
   desc.m_ExtraCodepoints = std::span(kExtraCodepoints);
 

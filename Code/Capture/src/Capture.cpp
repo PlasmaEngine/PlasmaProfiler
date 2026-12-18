@@ -1,8 +1,6 @@
 #include <pprf/Capture.h>
 
 #include <algorithm>
-#include <fstream>
-#include <iterator>
 
 namespace pprf
 {
@@ -24,108 +22,7 @@ namespace pprf
         values.push_back(*value);
       return values;
     }
-
-    void SetError(std::string* out_error, std::string text)
-    {
-      if (out_error)
-        *out_error = std::move(text);
-    }
   } // namespace
-
-  std::optional<Capture> Capture::Load(const std::filesystem::path& path, std::string* out_error)
-  {
-    std::ifstream file(path, std::ios::binary);
-    if (!file)
-    {
-      SetError(out_error, "cannot open '" + path.string() + "'");
-      return std::nullopt;
-    }
-
-    const std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-
-    if (bytes.size() < 8)
-    {
-      SetError(out_error, "'" + path.string() + "' is too short to be a .plprof file");
-      return std::nullopt;
-    }
-
-    std::uint32_t magic = 0;
-    std::uint32_t version = 0;
-    for (int i = 0; i < 4; ++i)
-    {
-      magic |= static_cast<std::uint32_t>(bytes[i]) << (8 * i);
-      version |= static_cast<std::uint32_t>(bytes[4 + i]) << (8 * i);
-    }
-
-    if (magic != FileMagic)
-    {
-      SetError(out_error, "'" + path.string() + "' is not a .plprof file");
-      return std::nullopt;
-    }
-
-    if (version != PacketVersion)
-    {
-      SetError(out_error, "'" + path.string() + "' has version " + std::to_string(version) + ", this build reads version " + std::to_string(PacketVersion));
-      return std::nullopt;
-    }
-
-    Capture capture;
-    const std::span<const std::uint8_t> packets(bytes.data() + 8, bytes.size() - 8);
-    const DecodeResult result = Decode(packets, capture);
-
-    if (result.error == DecodeError::WrongVersion)
-    {
-      SetError(out_error, "a packet at byte " + std::to_string(8 + result.consumed) + " has the wrong version");
-      return std::nullopt;
-    }
-
-    if (result.error == DecodeError::Malformed)
-    {
-      SetError(out_error, "the packet at byte " + std::to_string(8 + result.consumed) + " is malformed");
-      return std::nullopt;
-    }
-
-    if (result.consumed != packets.size())
-    {
-      SetError(out_error, "the file ends inside a packet (" + std::to_string(packets.size() - result.consumed) + " trailing bytes)");
-      return std::nullopt;
-    }
-
-    if (!capture.HasHello())
-    {
-      SetError(out_error, "the capture has no Hello packet");
-      return std::nullopt;
-    }
-
-    return capture;
-  }
-
-  bool Capture::Save(const std::filesystem::path& path, std::string* out_error) const
-  {
-    std::vector<std::uint8_t> bytes;
-    for (int i = 0; i < 4; ++i)
-      bytes.push_back(static_cast<std::uint8_t>(FileMagic >> (8 * i)));
-    for (int i = 0; i < 4; ++i)
-      bytes.push_back(static_cast<std::uint8_t>(std::uint32_t(PacketVersion) >> (8 * i)));
-
-    Encode(bytes);
-
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file)
-    {
-      SetError(out_error, "cannot open '" + path.string() + "' for writing");
-      return false;
-    }
-
-    file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!file)
-    {
-      SetError(out_error, "cannot write '" + path.string() + "'");
-      return false;
-    }
-
-    return true;
-  }
 
   void Capture::Encode(std::vector<std::uint8_t>& out_packets) const
   {
@@ -137,11 +34,12 @@ namespace pprf
     writer.Write(hello);
 
     std::vector<StringEntry> strings;
-    for (std::uint32_t id = 1; id < m_strings.size(); ++id)
+    for (const auto& [id, text] : m_strings)
     {
-      if (!m_strings[id].empty())
-        strings.push_back({id, m_strings[id]});
+      if (!text.empty())
+        strings.push_back({id, text});
     }
+    std::sort(strings.begin(), strings.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
     if (!strings.empty())
       writer.Write(std::span<const StringEntry>(strings));
 
@@ -231,7 +129,8 @@ namespace pprf
 
   std::string_view Capture::GetString(std::uint32_t id) const
   {
-    return id < m_strings.size() ? std::string_view(m_strings[id]) : std::string_view();
+    const auto it = m_strings.find(id);
+    return it != m_strings.end() ? std::string_view(it->second) : std::string_view();
   }
 
   std::uint32_t Capture::FindString(std::string_view text) const
@@ -330,9 +229,6 @@ namespace pprf
     {
       if (e.id == 0)
         continue;
-
-      if (m_strings.size() <= e.id)
-        m_strings.resize(static_cast<std::size_t>(e.id) + 1);
 
       m_strings[e.id] = e.text;
       m_stringLookup.emplace(e.text, e.id);

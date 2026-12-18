@@ -13,6 +13,9 @@
 
 namespace pprf
 {
+  // Only the file envelope changes. All three store version 2 packets.
+  enum class FileFormat { V2, V3, V3Zstd };
+
   struct FrameRecord
   {
     Frame frame;
@@ -32,7 +35,11 @@ namespace pprf
     static std::optional<Capture> Load(const std::filesystem::path& path, std::string* out_error = nullptr);
 
     /// Writes the .plprof header and Encode() to 'path'.
-    bool Save(const std::filesystem::path& path, std::string* out_error = nullptr) const;
+    bool Save(const std::filesystem::path& path, std::string* out_error = nullptr, FileFormat format = FileFormat::V2) const;
+
+    /// Validate and rewrap the original packets, including unknown extensions, without re-encoding the model.
+    static bool Repack(const std::filesystem::path& source, const std::filesystem::path& destination,
+      FileFormat format, std::string* out_error = nullptr);
 
     /// Encodes the whole capture as a packet stream that starts with Hello.
     void Encode(std::vector<std::uint8_t>& out_packets) const;
@@ -103,7 +110,7 @@ namespace pprf
     bool m_hasHello = false;
     bool m_hasGoodbye = false;
 
-    std::vector<std::string> m_strings; // indexed by id, [0] is always empty
+    std::unordered_map<std::uint32_t, std::string> m_strings; // producer IDs can be sparse
     std::unordered_map<std::string, std::uint32_t> m_stringLookup;
 
     std::vector<ThreadEntry> m_threads;

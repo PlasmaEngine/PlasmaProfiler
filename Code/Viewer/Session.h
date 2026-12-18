@@ -118,7 +118,9 @@ namespace ppv
     Capture,    ///< Stop and Start capture (Unsubscribe and Subscribe)
     Detail,     ///< the detail level (Subscribe)
     DeepDetail, ///< the Deep detail level in particular
-    Leaks,      ///< leak marks and play/stop cycles
+    Bookmark,
+    LeakMark,
+    LeakCycle,
   };
 
   enum class LiveState
@@ -187,9 +189,7 @@ namespace ppv
     /// Leak hunting: remember what is allocated now, or let the application run play/stop cycles and report what grew.
     void LeakMark(const std::string& label);
     void LeakCycle(std::uint8_t cycles);
-    /// Why the connected application cannot honour 'control', or empty when it can or nothing says it cannot. Until
-    /// Hello carries a capabilities mask, this is inferred from the producer Hello names and from what the application
-    /// has sent so far.
+    /// Prefer the explicit Hello mask, with producer inference only for legacy peers.
     std::string WhyUnsupported(LiveControl control) const;
     std::uint64_t KeptBytes() const { return m_keptBytes; }
     /// Every byte the application sent, kept or not; after Stop capture it should stay flat.
@@ -206,6 +206,11 @@ namespace ppv
     std::size_t selFirst = 0;
     std::size_t selLast = 0;
     std::uint32_t selName = 0; ///< the selected scope or GPU pass name
+    std::optional<pprf::GpuQueue> selQueue;
+    bool MatchesGpu(std::uint32_t name, pprf::GpuQueue queue) const
+    {
+      return selName == name && (!selQueue || *selQueue == queue);
+    }
     std::uint64_t version = 1; ///< goes up whenever the capture's data changes
     pprf::Detail detail = pprf::Detail::Frame;
 

@@ -1,7 +1,7 @@
 using PlasmaBuild.Core.Configuration;
 using PlasmaBuild.Core.Rules;
 
-// PPRF codec, the in-memory capture model and analysis (digest, diff, exports). Standard C++20 only.
+// PPRF codec, the in-memory capture model and analysis (digest, diff, exports).
 
 public class PlasmaProfilerCaptureModule : ModuleRules
 {
@@ -14,6 +14,7 @@ public class PlasmaProfilerCaptureModule : ModuleRules
         PCHUsage = PCHUsage.NoPCHs;
 
         PublicIncludePaths.Add("include");
+        PrivateDependencies.Add("ProfilerZstdModule");
 
         PlasmaProfilerRules.ApplyCommonSettings(this);
     }

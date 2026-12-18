@@ -156,7 +156,9 @@ namespace ppv
 
   int ViewerApp::RunInteractive()
   {
+    EnableDrops(true);
     const int code = m_App.Run(std::bind_front(&ViewerApp::OnFrame, this));
+    EnableDrops(false);
 
     std::string key;
     for (std::size_t i = 0; i < kMaxRecent; ++i)
@@ -173,6 +175,14 @@ namespace ppv
     const char* szPath = options.snapshotPath.c_str();
     const std::uint32_t uiWaitMs = options.waitMs;
     const bool bStopCapture = options.stopCapture;
+    if (!options.dropPath.empty())
+    {
+      if (!TestDrop(PathFromUtf8(options.dropPath)))
+        return 1;
+      ProcessDrop();
+      if (m_Session && options.selFirst >= 0)
+        m_Session->Select(static_cast<std::size_t>(options.selFirst), static_cast<std::size_t>(std::max(options.selLast, options.selFirst)));
+    }
 
     // Live sessions get time to receive data, optionally with a Stop capture in the middle, so the snapshot can show it.
     const auto receive = [this](std::uint32_t uiMs)
@@ -281,6 +291,11 @@ namespace ppv
     plUiLog::Success("Plasma Profiler: wrote a {}x{} snapshot to '{}'.", img.m_uiWidth, img.m_uiHeight, szPath);
 
     // a capture that was asked for and did not open fails the run, so scripts notice
+    if (!options.dropPath.empty() && (!m_Session || m_Session->path != PathFromUtf8(options.dropPath) || m_MessageBox.m_bOpen))
+    {
+      plUiLog::Error("Plasma Profiler: drop failed. Previous capture retained: {}.", m_Session ? m_Session->title : "none");
+      return 1;
+    }
     if (!options.openPath.empty() && !m_Session)
     {
       plUiLog::Error("Plasma Profiler: the capture '{}' could not be opened.", options.openPath.c_str());
@@ -447,7 +462,7 @@ namespace ppv
     std::unique_ptr<Session> session = Session::Open(PathFromUtf8(path), &error);
     if (!session)
     {
-      m_MessageBox.Open("The capture could not be opened", SV(error.empty() ? std::string("The file is not a Plasma Profiler capture.") : error));
+      m_MessageBox.Open("Could not open capture", SV(error + " Choose another .plprof file or drop it here."));
       return;
     }
     AddRecent(path);
@@ -465,21 +480,22 @@ namespace ppv
       m_Recent.resize(kMaxRecent);
   }
 
-  void ViewerApp::SaveFileDialog()
+  void ViewerApp::SaveFileDialog(bool compressed)
   {
     if (!m_Session || m_Session->FrameCount() == 0)
       return;
     plUiFileDialogDesc desc;
-    desc.m_sTitle = "Save the capture";
+    desc.m_sTitle = compressed ? "Save compressed capture (PPRF v3)" : "Save the capture";
     desc.m_sDefaultExtension = "plprof";
-    desc.m_sDefaultFileName = "Capture.plprof";
+    desc.m_sDefaultFileName = compressed ? "Capture-compressed.plprof" : "Capture.plprof";
     desc.m_Filters = std::span(kCaptureFilter);
     plUiString path;
     if (!plUiPlatformShell::SaveFileDialog(m_App.GetWindow().GetNativeHandle(), desc, path))
       return;
 
     std::string error;
-    if (m_Session->cap.Save(PathFromUtf8(path.c_str()), &error))
+    const auto format = compressed ? pprf::FileFormat::V3Zstd : pprf::FileFormat::V2;
+    if (m_Session->cap.Save(PathFromUtf8(path.c_str()), &error, format))
     {
       m_Session->unsaved = false;
       m_Session->path = PathFromUtf8(path.c_str());
@@ -517,11 +533,12 @@ namespace ppv
     m_Page = Page::Timeline;
   }
 
-  void ViewerApp::SelectScope(std::uint32_t nameId)
+  void ViewerApp::SelectScope(std::uint32_t nameId, std::optional<pprf::GpuQueue> queue)
   {
     if (!m_Session)
       return;
     m_Session->selName = nameId;
+    m_Session->selQueue = queue;
     m_SelInstance = Instance();
   }
 
@@ -543,6 +560,7 @@ namespace ppv
   {
     m_Actions.Add("file.open", "Open a capture\xE2\x80\xA6", plUiShortcut(plUiKey::O, true), [this] { OpenFileDialog(false); });
     m_Actions.Add("file.save", "Save the capture\xE2\x80\xA6", plUiShortcut(plUiKey::S, true), [this] { SaveFileDialog(); });
+    m_Actions.Add("file.compress", "Save compressed capture (PPRF v3)\xE2\x80\xA6", plUiShortcut(plUiKey::S, true, true), [this] { SaveFileDialog(true); });
     m_Actions.Add("file.demo", "Open the demo capture", plUiShortcut(), [this] { SetSession(Session::Demo()); });
     m_Actions.Add("file.close", "Close the capture", plUiShortcut(plUiKey::W, true), [this] { CloseSession(); });
     m_Actions.Add("live.connect", "Connect to an application\xE2\x80\xA6", plUiShortcut(plUiKey::L, true), [this] { m_ConnectDialog.Open("Connect to an application", "Address of the application (host:port). The default port is 8086.", "localhost:8086"); });
@@ -609,6 +627,7 @@ namespace ppv
     plUiDrawBuilder& b = ref_ui.GetBuilder();
     b.SetGeometryFeather(1.0f);
     m_bHoverCard = false;
+    ProcessDrop();
 
     if (m_Session)
       m_Session->Pump();
@@ -617,10 +636,12 @@ namespace ppv
     const bool bHasFrames = m_Session && m_Session->FrameCount() > 0;
     const bool bLive = m_Session && m_Session->IsLive();
     m_Actions.Find("file.save")->m_bEnabled = bHasFrames;
+    m_Actions.Find("file.compress")->m_bEnabled = bHasFrames;
     m_Actions.Find("file.close")->m_bEnabled = m_Session != nullptr;
     m_Actions.Find("live.capture")->m_bEnabled = bLive && m_Session->State() == LiveState::Connected && m_Session->WhyUnsupported(LiveControl::Capture).empty();
     m_Actions.Find("live.pause")->m_bEnabled = bLive;
-    m_Actions.Find("live.bookmark")->m_bEnabled = bLive && m_Session->State() == LiveState::Connected;
+    m_Actions.Find("live.bookmark")->m_bEnabled = bLive && m_Session->State() == LiveState::Connected &&
+      m_Session->capturing && m_Session->WhyUnsupported(LiveControl::Bookmark).empty();
     m_Actions.Find("view.budget")->m_bEnabled = m_Session != nullptr;
     m_Actions.Find("view.modules")->m_bEnabled = m_Session != nullptr;
     ref_ui.ProcessShortcuts(m_Actions);
@@ -634,7 +655,7 @@ namespace ppv
       DrawStartPage(plUiRect(0, top, client.width, bottom - top));
     else
     {
-      if (bHasFrames)
+      if (m_Session->FrameCount() > 0)
       {
         DrawRibbon(plUiRect(0, top, client.width, kRibbonHeight));
         top += kRibbonHeight;
@@ -655,7 +676,8 @@ namespace ppv
       b.PopClip();
 
       b.PushClip(inspectorRect);
-      DrawInspector(inspectorRect);
+      if (m_Session)
+        DrawInspector(inspectorRect);
       b.PopClip();
     }
 
@@ -693,7 +715,7 @@ namespace ppv
           EmptyState(rect, "Connected", "Waiting for the first frame from the application.");
           break;
         default:
-          EmptyState(rect, "This capture has no frames", "The file holds no frame data. It may have been written before the first frame finished.");
+          EmptyState(rect, "This capture has no frames", "Recording may have stopped before the first frame finished. Drop another .plprof file here or press Ctrl+O.");
           break;
       }
       return;
@@ -753,9 +775,11 @@ namespace ppv
       }
       if (ToolButtonRight(right, by, "Save\xE2\x80\xA6", plUiButtonStyle::Secondary, m_Session->FrameCount() == 0))
         SaveFileDialog();
+      m_Ui.SetTooltip("Save as v2 (Ctrl+S). For a smaller v3 capture, use Ctrl+Shift+S.");
     }
     if (ToolButtonRight(right, by, "Open\xE2\x80\xA6", plUiButtonStyle::Quiet))
       OpenFileDialog(false);
+    m_Ui.SetTooltip("Open a capture (Ctrl+O) or drop one .plprof file into this window.");
 
     if (!m_Session)
       return;
@@ -767,8 +791,12 @@ namespace ppv
       m_Ui.Separator(plUiRect(right - 2.0f, by + 4.0f, 1.0f, 20.0f), true);
       right -= 12.0f;
 
-      if (ToolButtonRight(right, by, "Bookmark", plUiButtonStyle::Quiet, !bConnected || !s.capturing))
+      const float bookmarkRight = right;
+      const auto whyBookmark = s.WhyUnsupported(LiveControl::Bookmark);
+      if (ToolButtonRight(right, by, "Bookmark", plUiButtonStyle::Quiet, !bConnected || !s.capturing || !whyBookmark.empty()))
         m_Actions.Trigger("live.bookmark");
+      if (bConnected)
+        ExplainDisabled(LastToolButtonRight(bookmarkRight, right, by), "BookmarkWhy", whyBookmark);
 
       // Stop capture: the application stops sending and nothing more is stored, but every frame so far stays. An
       // application that would keep sending gets the button greyed out, with the reason as its tooltip.
@@ -844,8 +872,11 @@ namespace ppv
     std::string sub;
     if (s.FrameCount() > 0)
     {
-      const double seconds = (s.FrameBeginUs(s.FrameCount() - 1) + s.FrameSpanUs(s.FrameCount() - 1) - s.FrameBeginUs(0)) / 1'000'000.0;
-      sub = FmtCount(s.FrameCount()) + " frames \xC2\xB7 " + FmtSeconds(seconds);
+      // A late GPU packet may have created a slot with no Frame timestamps.
+      sub = FmtCount(s.FrameCount()) + " frames";
+      const auto last = s.FrameCount() - 1;
+      if (s.Frames().front().hasFramePacket && s.Frames().back().hasFramePacket && s.FrameBeginUs(last) >= s.FrameBeginUs(0))
+        sub += " \xC2\xB7 " + FmtSeconds((static_cast<double>(s.FrameBeginUs(last) - s.FrameBeginUs(0)) + s.FrameSpanUs(last)) / 1'000'000.0);
       if (s.cap.HasHello() && !s.cap.GetHello().platform.empty())
         sub += " \xC2\xB7 " + s.cap.GetHello().platform;
     }

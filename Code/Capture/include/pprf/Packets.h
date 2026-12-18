@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -49,6 +50,17 @@ namespace pprf
     LeakMark,
     LeakCycle,
   };
+
+  // Packet IDs 1..31 use their ID as a bit index. Control IDs 64..95 start at bit 32.
+  constexpr std::uint64_t Capability(PacketType type)
+  {
+    const auto id = static_cast<unsigned>(type);
+    if (id >= 64 && id < 96)
+      return 1ull << (id - 32);
+    return id > 0 && id < 32 ? 1ull << id : 0;
+  }
+
+  constexpr std::uint16_t HelloHasCapabilities = 1;
 
   enum class Detail : std::uint8_t { Summary, Frame, Full, Deep };
   enum class ThreadKind : std::uint8_t { Main, Worker, Loading, Other, Editor, Gpu };
@@ -108,9 +120,9 @@ namespace pprf
     std::uint8_t gpuCount = 1;
     Detail detail = Detail::Frame;
     /// Optional trailing field: what produced the stream and its version, e.g. "PlasmaProfilerSdk 0.2.0". Empty when
-    /// the producer did not send it; older readers skip it. Until Hello carries a capabilities mask, the viewer uses it
-    /// to tell which live controls the producer honours.
+    /// the producer did not send it. Older readers skip the extensions.
     std::string producer;
+    std::optional<std::uint64_t> capabilities; // absent = legacy, zero = explicitly none
   };
 
   struct StringEntry

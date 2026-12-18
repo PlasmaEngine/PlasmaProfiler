@@ -18,6 +18,7 @@ namespace
                  "\n"
                  "Usage:\n"
                  "  plasmaprof info <capture.plprof>\n"
+                 "  plasmaprof repack <input.plprof> <output.plprof> <v2|v3|zstd>\n"
                  "  plasmaprof digest <capture.plprof> [-o <out.md>] [--top <n>]\n"
                  "  plasmaprof diff <base.plprof> <test.plprof> [-o <out.md>] [--fail-pct <percent>] [--min-delta-ms <ms>]\n"
                  "  plasmaprof export-chrome <capture.plprof> <out.json>\n"
@@ -111,6 +112,16 @@ namespace
     std::cout << "App:        " << hello.appName << "\n";
     std::cout << "Platform:   " << hello.platform << "\n";
     std::cout << "Process:    " << hello.processId << "\n";
+    if (hello.capabilities)
+      std::cout << "Capabilities: 0x" << std::hex << *hello.capabilities << std::dec << "\n";
+    std::array<std::size_t, 256> queues{};
+    for (const auto& frame : capture->GetFrames())
+      for (const auto& gpu : frame.gpu)
+        for (const auto& pass : gpu.passes)
+          ++queues[static_cast<unsigned>(pass.queue)];
+    for (unsigned q = 0; q < queues.size(); ++q)
+      if (queues[q])
+        std::cout << "GPU " << pprf::ToString(static_cast<pprf::GpuQueue>(q)) << ": " << queues[q] << " passes\n";
     std::cout << "Budget:     " << hello.frameBudgetMs << " ms\n";
     std::cout << "Frames:     " << capture->GetFrames().size() << "\n";
     std::cout << "Threads:    " << capture->GetThreads().size() << "\n";
@@ -213,6 +224,24 @@ int main(int argc, char** argv)
   }
 
   const std::string command = argv[1];
+  if (command == "repack")
+  {
+    const std::string format = argc == 5 ? argv[4] : "";
+    if (format != "v2" && format != "v3" && format != "zstd")
+    {
+      PrintUsage();
+      return 2;
+    }
+    std::string error;
+    const auto target = format == "v2" ? pprf::FileFormat::V2 :
+      format == "v3" ? pprf::FileFormat::V3 : pprf::FileFormat::V3Zstd;
+    if (!pprf::Capture::Repack(argv[2], argv[3], target, &error))
+    {
+      std::cerr << "error: " << error << "\n";
+      return 1;
+    }
+    return 0;
+  }
   const Args args = ParseArgs(argc, argv, 2);
   if (!args.ok)
     return 2;

@@ -28,7 +28,7 @@ namespace ppv
 
     Text(plUiRect(x0, y, totalW, 34.0f), "See where every frame goes", 24.0f, T.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
     y += 40.0f;
-    Text(plUiRect(x0, y, totalW, 20.0f), "Open a capture file, or connect to a running C or C++ application that uses the Plasma Profiler SDK.", 13.5f, T.m_TextDim);
+    Text(plUiRect(x0, y, totalW, 20.0f), "Drop a .plprof file anywhere in this window, open a recent capture or connect to a running application.", 13.5f, T.m_TextDim);
     y += 40.0f;
 
     // --- captures ---
@@ -50,7 +50,7 @@ namespace ppv
       Text(plUiRect(cx, cy, 300.0f, 14.0f), "RECENT", 10.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
       cy += 22.0f;
       if (m_Recent.empty())
-        m_Ui.Label(plUiFontSlot::Body, plUiRect(cx, cy, left.width - 40.0f, 40.0f), "Captures you open or save are listed here. Capture files end in .plprof.", 12.5f, T.m_TextFaint, plUiTextHAlign::Left, plUiTextVAlign::Top, true);
+        m_Ui.Label(plUiFontSlot::Body, plUiRect(cx, cy, left.width - 40.0f, 44.0f), "Captures you open or save will appear here. Try the demo to explore a recorded frame.", 12.5f, T.m_TextDim, plUiTextHAlign::Left, plUiTextVAlign::Top, true);
 
       std::string toOpen;
       for (std::size_t i = 0; i < m_Recent.size() && cy + 40.0f < left.y + left.height - 10.0f; ++i)

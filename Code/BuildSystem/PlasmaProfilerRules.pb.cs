@@ -19,8 +19,7 @@ public static class PlasmaProfilerRules
     }
 
     /// <summary>
-    /// Language and warning settings every Plasma Profiler module uses. The code depends on the C and C++ standard
-    /// libraries and the OS only.
+    /// Language and warning settings shared by Plasma Profiler modules.
     /// </summary>
     public static void ApplyCommonSettings(ModuleRules module)
     {

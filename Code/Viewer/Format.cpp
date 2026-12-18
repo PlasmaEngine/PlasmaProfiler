@@ -67,7 +67,7 @@ namespace ppv
   {
     char text[48];
     if (seconds >= 60.0)
-      snprintf(text, sizeof(text), "%d min %02d s", static_cast<int>(seconds) / 60, static_cast<int>(seconds) % 60);
+      snprintf(text, sizeof(text), "%lld min %02lld s", static_cast<long long>(seconds) / 60, static_cast<long long>(seconds) % 60);
     else
       snprintf(text, sizeof(text), "%.1f s", seconds);
     return text;

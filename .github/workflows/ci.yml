@@ -26,6 +26,9 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout pinned zstd sources
+        run: git submodule update --init External/zstd
+
       # The viewer is built on PlasmaUI, a private submodule. It is checked out at the commit this repository pins;
       # PLASMABUILD_TOKEN needs read access to it as well as to PlasmaBuild.
       - name: Read the pinned PlasmaUI commit

@@ -141,7 +141,8 @@ namespace ppv
     auto s = std::make_unique<Session>();
     s->cap = std::move(*loaded);
     s->path = path;
-    s->title = path.filename().string();
+    const auto title = path.filename().u8string();
+    s->title.assign(title.begin(), title.end());
     s->follow = false;
     if (s->cap.HasHello())
       s->detail = s->cap.GetHello().detail;
@@ -288,9 +289,30 @@ namespace ppv
 
   std::string Session::WhyUnsupported(LiveControl control) const
   {
-    // an application from elsewhere (the engine, another tool) is trusted with every control
-    if (!m_client || !cap.HasHello())
+    if (!m_client)
       return {};
+    if (!cap.HasHello())
+      return "Waiting for the application's Hello packet.";
+    if (const auto mask = cap.GetHello().capabilities)
+    {
+      using enum pprf::PacketType;
+      const auto has = [&](pprf::PacketType type) { return (*mask & Capability(type)) != 0; };
+      switch (control)
+      {
+        case LiveControl::Capture:
+          return has(Subscribe) && has(Unsubscribe) ? "" : "This application cannot stop and resume a live capture.";
+        case LiveControl::Detail:
+          return has(Subscribe) ? "" : "This application cannot change capture detail.";
+        case LiveControl::DeepDetail:
+          return has(Subscribe) && (has(DeepStatus) || has(Samples)) ? "" : "This application does not provide Deep data.";
+        case LiveControl::Bookmark:
+          return has(Bookmark) ? "" : "This application does not accept bookmarks.";
+        case LiveControl::LeakMark:
+          return has(LeakMark) ? "" : "This application does not accept leak marks.";
+        case LiveControl::LeakCycle:
+          return has(LeakCycle) && has(LeakReport) ? "" : "This application cannot run and report leak cycles.";
+      }
+    }
     const Producer producer = IdentifyProducer(cap.GetHello());
     if (!producer.sdk)
       return {};
@@ -310,7 +332,10 @@ namespace ppv
         if (counts[static_cast<std::uint8_t>(pprf::PacketType::DeepStatus)] == 0 && counts[static_cast<std::uint8_t>(pprf::PacketType::Samples)] == 0)
           return "This application uses " + producer.name + ", which has no Deep level yet. It sends the same as Full.";
         return {};
-      case LiveControl::Leaks:
+      case LiveControl::Bookmark:
+        return {};
+      case LiveControl::LeakMark:
+      case LiveControl::LeakCycle:
         if (counts[static_cast<std::uint8_t>(pprf::PacketType::LeakReport)] == 0)
           return "This application uses " + producer.name + ", which does not track allocations yet, so it cannot mark them or run leak cycles.";
         return {};
@@ -444,23 +469,16 @@ namespace ppv
     last = std::min(last, frames.size() - 1);
 
     const std::uint64_t mainThread = MainThread();
-    std::vector<std::uint32_t> rowOfName;   // name id -> row + 1
+    std::unordered_map<std::uint32_t, std::uint32_t> rowOfName; // sparse producer ID -> row + 1
     std::vector<std::size_t> rowSeenSlot;   // row -> last slot + 1 it was counted in
-    std::vector<std::uint32_t> gpuOfName;   // name id -> gpu row + 1
+    std::unordered_map<std::uint64_t, std::uint32_t> gpuOfName; // (queue, name) -> row + 1
     std::vector<std::vector<float>> gpuPerFrame;
     std::vector<std::size_t> gpuSeenSlot;
-    std::vector<std::uint32_t> ledgerOfName;
+    std::unordered_map<std::uint32_t, std::uint32_t> ledgerOfName;
     std::unordered_map<std::uint64_t, std::uint32_t> threadNode;
     std::vector<std::uint32_t> selfUs;
     std::vector<std::int32_t> parents;
     std::vector<std::uint32_t> nodeOf;
-
-    const auto slotFor = [](std::vector<std::uint32_t>& table, std::uint32_t id) -> std::uint32_t&
-    {
-      if (id >= table.size())
-        table.resize(static_cast<std::size_t>(id) + 64, 0);
-      return table[id];
-    };
 
     std::size_t timedFrames = 0;
     std::size_t gpuFrames = 0;
@@ -518,7 +536,7 @@ namespace ppv
           const double ms = s.durationUs / 1000.0;
           const double selfMs = selfUs[i] / 1000.0;
 
-          std::uint32_t& rowRef = slotFor(rowOfName, s.nameId);
+          std::uint32_t& rowRef = rowOfName[s.nameId];
           if (rowRef == 0)
           {
             out.rows.emplace_back();
@@ -570,7 +588,7 @@ namespace ppv
 
           if (isMain && s.depth == ledgerDepth)
           {
-            std::uint32_t& ledgerRef = slotFor(ledgerOfName, s.nameId);
+            std::uint32_t& ledgerRef = ledgerOfName[s.nameId];
             if (ledgerRef == 0)
             {
               out.ledger.push_back({s.nameId, 0});
@@ -588,7 +606,8 @@ namespace ppv
           if ((pass.flags & (pprf::GpuPassFlags::ViewScope | pprf::GpuPassFlags::NoGpuTiming)) != 0)
             continue;
 
-          std::uint32_t& ref = slotFor(gpuOfName, pass.nameId);
+          const auto key = (static_cast<std::uint64_t>(pass.queue) << 32) | pass.nameId;
+          std::uint32_t& ref = gpuOfName[key];
           if (ref == 0)
           {
             out.gpu.emplace_back();
