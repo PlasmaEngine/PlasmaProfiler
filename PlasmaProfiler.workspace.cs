@@ -14,5 +14,8 @@ public class PlasmaProfilerWorkspace : WorkspaceRules
         TargetNames.Add("PlasmaProfilerViewer");
         TargetNames.Add("GpuSampleD3D12");
         TargetNames.Add("GpuSampleVulkan");
+        TargetNames.Add("ProfilerSampling");
+        TargetNames.Add("SamplingTest");
+        TargetNames.Add("LineDemo");
     }
 }

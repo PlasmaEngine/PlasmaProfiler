@@ -127,6 +127,8 @@ namespace ppv
 
     if (options.demo)
       SetSession(Session::Demo());
+    if (options.sampleDemo)
+      OpenNative({});
     if (!options.openPath.empty())
       OpenFile(options.openPath, false);
     if (!options.host.empty())
@@ -301,7 +303,7 @@ namespace ppv
       plUiLog::Error("Plasma Profiler: drop failed. Previous capture retained: {}.", m_Session ? m_Session->title : "none");
       return 1;
     }
-    if (!options.openPath.empty() && !m_Session)
+    if (!options.openPath.empty() && !m_Session && !NativeOpened())
     {
       plUiLog::Error("Plasma Profiler: the capture '{}' could not be opened.", options.openPath.c_str());
       return 1;
@@ -425,6 +427,7 @@ namespace ppv
 
   void ViewerApp::SetSession(std::unique_ptr<Session> session)
   {
+    m_Native.reset();
     m_Session = std::move(session);
     m_SelInstance = Instance();
     m_uiRibbonFirst = 0;
@@ -455,7 +458,8 @@ namespace ppv
   {
     plUiFileDialogDesc desc;
     desc.m_sTitle = bBaseline ? "Open the baseline capture" : "Open a capture";
-    desc.m_Filters = std::span(kCaptureFilter);
+    static const plUiFileFilter openFilters[] = {{"Profiler captures or offline CPU traces", "*.plprof;*.etl"}, {"Windows CPU trace", "*.etl"}, {"All files", "*.*"}};
+    desc.m_Filters = bBaseline ? std::span<const plUiFileFilter>(kCaptureFilter) : std::span<const plUiFileFilter>(openFilters);
     plUiArray<plUiString> paths;
     if (plUiPlatformShell::OpenFileDialog(m_App.GetWindow().GetNativeHandle(), desc, paths) && !paths.empty())
       OpenFile(paths[0].c_str(), bBaseline);
@@ -463,6 +467,14 @@ namespace ppv
 
   void ViewerApp::OpenFile(const std::string& path, bool bBaseline)
   {
+    if (!bBaseline && _wcsicmp(PathFromUtf8(path).extension().c_str(), L".etl") == 0)
+    {
+      if (m_Session && m_Session->IsLive())
+        m_MessageBox.Open("Offline CPU samples", "Close the live session before opening an ETL.");
+      else
+        OpenNative(path);
+      return;
+    }
     std::string error;
     std::unique_ptr<Session> session = Session::Open(PathFromUtf8(path), &error);
     if (!session)
@@ -633,6 +645,14 @@ namespace ppv
     b.SetGeometryFeather(1.0f);
     m_bHoverCard = false;
     ProcessDrop();
+
+    if (m_Native)
+    {
+      DrawNative(client);
+      if (m_MessageBox.m_bOpen)
+        m_Ui.ShowMessageBox(m_MessageBox);
+      return;
+    }
 
     if (m_Session)
       m_Session->Pump();

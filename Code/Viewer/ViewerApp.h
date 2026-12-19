@@ -36,6 +36,7 @@ namespace ppv
 
   struct Options
   {
+    bool sampleDemo = false; ///< synthetic offline CPU samples, no collection
     std::string snapshotPath; ///< render one frame offscreen to this .bmp and exit
     std::string openPath;
     std::string dropPath;     ///< snapshot test of the Win32 drop handler
@@ -94,6 +95,12 @@ namespace ppv
     void QueueDrop(std::filesystem::path path);
 
   private:
+    struct NativeSamples;
+    std::shared_ptr<NativeSamples> m_Native;
+    void OpenNative(const std::string& path);
+    void DrawNative(const plUiRect& client);
+    bool NativeOpened() const;
+
     // --- ViewerApp.cpp: frame, chrome, commands ---
     void OnFrame(plUiContext& ref_ui, const plUiRect& client);
     void RegisterActions();
