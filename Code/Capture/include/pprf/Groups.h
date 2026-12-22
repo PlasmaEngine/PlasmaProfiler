@@ -16,6 +16,8 @@ namespace pprf
 
   constexpr std::uint8_t LogPower = 128;
   constexpr std::uint8_t ParentColumn = 132;
+  constexpr std::uint8_t PointsXY = 136;
+  constexpr std::uint8_t Links = 144;
 
   struct Metric
   {
@@ -75,5 +77,6 @@ namespace pprf
   {
     std::uint8_t slot = 0, metric = 0, row = 0;
     std::uint64_t first = 0, last = 0; // inclusive SDK frame IDs
+    bool nonzero = false;
   };
 }

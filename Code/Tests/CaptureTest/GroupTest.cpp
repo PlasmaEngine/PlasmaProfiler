@@ -330,6 +330,68 @@ TEST(ParentColumnReplay)
   CHECK_EQ(tree.Value(tree.samples.front(), 2, 1), 2);
 }
 
+TEST(RelationalReplay)
+{
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.capture_path = "relations.plprof";
+  CHECK_EQ(plp_init(&config), 0);
+  plp_group_desc points = {"test.xy", 1, "Motion", "Slot", 2, 3, {"A", "B"},
+    {{"Present", PLP_GAUGE_F32, PLP_COUNT, PLP_CHART | PLP_TABLE | PLP_XY}, {"X", PLP_GAUGE_F32, PLP_RATIO, PLP_CHART | PLP_TABLE},
+      {"Y", PLP_GAUGE_F32, PLP_RATIO, PLP_CHART | PLP_TABLE}}};
+  auto links = points;
+  links.id = "test.links";
+  links.metric_count = 2;
+  links.metrics[0].views = PLP_CHART | PLP_TABLE | PLP_LINKS;
+  CHECK(!plp_register_group(&links));
+  links.metrics[1].unit = PLP_COUNT;
+  const auto xy = plp_register_group(&points);
+  const auto graph = plp_register_group(&links);
+  CHECK(xy && graph);
+  plp_value cells[6]{};
+  cells[0].gauge = 0.5f;
+  CHECK(!plp_group_sample(xy, cells, 6));
+  CHECK(!plp_group_sample(graph, cells, 4));
+  cells[0].gauge = 1;
+  cells[2].gauge = 2;
+  CHECK(!plp_group_sample(xy, cells, 6));
+  cells[2].gauge = 0.75f;
+  CHECK(plp_group_sample(xy, cells, 6));
+  cells[2].gauge = 4;
+  CHECK(!plp_group_sample(graph, cells, 4));
+  cells[2].gauge = 1;
+  cells[0].gauge = 2;
+  cells[1].gauge = 3;
+  CHECK(plp_group_sample(graph, cells, 4));
+  plp_shutdown();
+
+  auto capture = Capture::Load(config.capture_path);
+  if (!capture || capture->GetGroups().size() != 2)
+  {
+    CHECK(false);
+    return;
+  }
+  CHECK_EQ(capture->GetGroups()[0].desc.Presentation(0), PointsXY);
+  CHECK_EQ(capture->GetGroups()[1].desc.Presentation(0), Links);
+  for (const auto& group : capture->GetGroups())
+  {
+    CHECK_EQ(group.samples.size(), 1u);
+  }
+  if (capture->GetGroups()[1].samples.empty())
+  {
+    return;
+  }
+  const auto frame = capture->GetGroups()[1].samples.front().frame;
+  capture->groupSelection = GroupSelection{1, 0, 1, frame, frame, true};
+  for (auto format : {FileFormat::V2, FileFormat::V3, FileFormat::V3Zstd})
+  {
+    CHECK(capture->Save("relations-copy.plprof", nullptr, format));
+    const auto copy = Capture::Load("relations-copy.plprof");
+    CHECK(copy && copy->groupSelection && copy->groupSelection->nonzero && copy->groupSelection->row == 1);
+  }
+}
+
 TEST(ScalarFieldReplay)
 {
   plp_config config;

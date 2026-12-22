@@ -567,6 +567,7 @@ typedef struct
   plp_metric_kind kinds[PLP_MAX_METRICS];
   uint32_t lanes;
   uint32_t has_parent;
+  uint32_t relation;
   int grid;
   struct
   {
@@ -648,6 +649,19 @@ plp_group plp_register_group(const plp_group_desc* d)
         return 0;
       switch (m->views & ~(PLP_CHART | PLP_TABLE))
       {
+        case PLP_XY:
+        case PLP_LINKS:
+        {
+          const int xy = m->views == (PLP_XY | PLP_CHART | PLP_TABLE);
+          if (i != 0 || m->kind != PLP_GAUGE_F32 || m->unit != PLP_COUNT || d->metric_count < (xy ? 3u : 2u) ||
+              d->metrics[1].kind != PLP_GAUGE_F32 || d->metrics[1].unit != (xy ? PLP_RATIO : PLP_COUNT) ||
+              (xy && (d->metrics[2].kind != PLP_GAUGE_F32 || d->metrics[2].unit != PLP_RATIO)))
+          {
+            return 0;
+          }
+          temp.relation = xy ? PLP_XY : PLP_LINKS;
+          break;
+        }
         case PLP_PARENT:
           if (i + 1 != d->metric_count || m->kind != PLP_GAUGE_F32 || m->unit != PLP_COUNT)
           {
@@ -767,6 +781,16 @@ static int plp_submit_matrix(plp_group handle, const plp_value* values, uint32_t
         if (v != 1.0f || active_row == j / group->metrics)
           goto done;
         active_row = j / group->metrics;
+      }
+      if (group->relation == PLP_XY && j % group->metrics < 3 &&
+          (v > 1 || (j % group->metrics == 0 && v != 0 && v != 1)))
+      {
+        goto done;
+      }
+      if (group->relation == PLP_LINKS && j % group->metrics < 2 &&
+          (v >= (float)(1u << (j % group->metrics == 0 ? group->rows : 24)) || v != (float)(uint32_t)v))
+      {
+        goto done;
       }
       if (group->has_parent && (j + 1) % group->metrics == 0 &&
           (v > (float)(j / group->metrics) || v != (float)(uint32_t)v))

@@ -140,6 +140,11 @@ enum { PLP_LOG_POWER = 128 };
    final count gauge stores zero for roots or an earlier row's 1-based index.
    Emit rows in preorder. Readers without this hint still show the table. */
 enum { PLP_PARENT = 132 };
+/* Exact presentation codes, combined only with CHART | TABLE. First gauge
+   column only. XY takes presence (0/1), normalized X and Y. LINKS takes
+   outgoing row bits (bit zero is row zero) and an activity count. */
+#define PLP_RELATIONAL_VIEWS 1
+enum { PLP_XY = 136, PLP_LINKS = 144 };
 typedef struct {
   const char* name;
   plp_metric_kind kind;

@@ -1,6 +1,7 @@
 #include <pprf/Capture.h>
 #include <algorithm>
 #include <bit>
+#include <cmath>
 
 namespace pprf
 {
@@ -13,7 +14,8 @@ namespace pprf
       Matrix = 2,
       Selection = 3,
       Coverage = 4,
-      Field = 5
+      Field = 5,
+      NonzeroFilter = 6
     };
 
     struct Cursor
@@ -130,6 +132,19 @@ namespace pprf
     if (m.kind != MetricKind::Gauge)
     {
       return 0;
+    }
+    if (index == 0 && m.unit == MetricUnit::Count && metrics.size() >= 2 && metrics[1].Supported() &&
+        metrics[1].kind == MetricKind::Gauge)
+    {
+      if (m.views == (Chart | Table | Links) && metrics[1].unit == MetricUnit::Count)
+      {
+        return Links;
+      }
+      if (m.views == (Chart | Table | PointsXY) && metrics.size() >= 3 && metrics[1].unit == MetricUnit::Ratio &&
+          metrics[2].Supported() && metrics[2].kind == MetricKind::Gauge && metrics[2].unit == MetricUnit::Ratio)
+      {
+        return PointsXY;
+      }
     }
     if (m.views == (Chart | Table | ParentColumn) && m.unit == MetricUnit::Count && index + 1 == metrics.size())
     {
@@ -312,6 +327,17 @@ namespace pprf
       group.evicted = lost;
       return true;
     }
+    if (tag == NonzeroFilter)
+    {
+      // Optional local hint immediately following its ordinary selection.
+      if (!r.Done() || !groupSelection || groupSelection->slot != slot)
+      {
+        return false;
+      }
+      groupSelection->nonzero = true;
+      groupViews[slot] = groupSelection;
+      return true;
+    }
     if (tag == Selection)
     {
       GroupSelection s{slot, r.Byte(), r.Byte(), r.Index(), r.Index()};
@@ -329,6 +355,7 @@ namespace pprf
       return false;
     }
     GroupSample point;
+    const auto relation = d.Presentation(0);
     point.frame = r.Index();
     const auto* frame = FindFrame(point.frame);
     if (!frame || !frame->hasFramePacket || (!group.samples.empty() && point.frame <= group.samples.back().frame) ||
@@ -344,6 +371,16 @@ namespace pprf
       {
         const float v = std::bit_cast<float>(value);
         if (!(v >= 0 && v <= 1e12f))
+        {
+          return false;
+        }
+        const auto column = i % d.metrics.size();
+        if (relation == PointsXY && column < 3 && (v > 1 || (column == 0 && v != 0 && v != 1)))
+        {
+          return false;
+        }
+        if (relation == Links && column < 2 &&
+            (v >= static_cast<float>(1u << (column == 0 ? d.rows.size() : 24)) || v != std::floor(v)))
         {
           return false;
         }
@@ -460,6 +497,14 @@ namespace pprf
       w.U64(groupSelection->first);
       w.U64(groupSelection->last);
       w.EndPacket();
+      if (view.nonzero)
+      {
+        w.BeginPacket(PacketType::Group);
+        w.U8(Grammar);
+        w.U8(NonzeroFilter);
+        w.U8(view.slot);
+        w.EndPacket();
+      }
     };
     for (const auto& view : groupViews)
     {

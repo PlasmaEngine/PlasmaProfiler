@@ -200,6 +200,8 @@ namespace ppv
     std::size_t m_Group = 0, m_Metric = 0, m_Row = 0;
     float m_RailScroll = 0, m_GroupScroll = 0;
     std::array<plUiTextEditState, 8> m_GroupFilters;
+    std::array<bool, 8> m_Nonzero{};
+    bool m_RevealGroupRow = false;
     float m_fInspectorWidth = 340.0f;
     std::vector<std::string> m_Recent;
     std::optional<std::filesystem::path> m_Drop;

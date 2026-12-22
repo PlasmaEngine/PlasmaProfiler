@@ -340,6 +340,7 @@ namespace ppv
       plUiLog::Info("Group {} v{} metric {} row {} frames {}-{} samples {} skipped {}.", group.desc.id,
         group.desc.revision, m_Metric, m_Row, hint.first, hint.last, group.samples.size(), m_Session->cap.SkippedGroups());
       plUiLog::Info("Presentation {} at frame {}.", static_cast<unsigned>(group.desc.Presentation(m_Metric)), hint.last);
+      plUiLog::Info("Nonzero filter {}.", hint.nonzero ? "on" : "off");
     }
     if (!options.saveSnapshotCapture.empty())
     {
@@ -484,6 +485,7 @@ namespace ppv
     m_Native.reset();
     m_Session = std::move(session);
     m_Group = m_Metric = m_Row = 0;
+    m_Nonzero.fill(false);
     m_RailScroll = m_GroupScroll = 0;
     for (auto& filter : m_GroupFilters)
     {

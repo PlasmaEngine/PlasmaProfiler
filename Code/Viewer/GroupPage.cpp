@@ -17,6 +17,7 @@ namespace ppv
     {
       const auto& saved = m_Session->cap.groupViews[groups[index].slot];
       m_Row = saved ? saved->row : 0;
+      m_Nonzero[groups[index].slot] = saved && saved->nonzero;
       m_Metric = saved ? saved->metric : 0;
       const auto& metrics = groups[index].desc.metrics;
       if (m_Metric >= metrics.size() || !metrics[m_Metric].Supported())
@@ -24,7 +25,7 @@ namespace ppv
         m_Metric = static_cast<std::size_t>(
           std::find_if(metrics.begin(), metrics.end(), [](const auto& m) { return m.Supported(); }) - metrics.begin());
       }
-      m_GroupScroll = 30.0f * static_cast<float>(m_Row);
+      m_RevealGroupRow = true;
     }
     m_Group = index;
     m_Page = Page::Producer;
@@ -38,6 +39,7 @@ namespace ppv
     {
       s.cap.groupSelection = pprf::GroupSelection{s.cap.GetGroups()[m_Group].slot, static_cast<std::uint8_t>(m_Metric),
         static_cast<std::uint8_t>(m_Row), s.Frames()[s.selFirst].frame.frameIndex, s.Frames()[s.selLast].frame.frameIndex};
+      s.cap.groupSelection->nonzero = m_Nonzero[s.cap.groupSelection->slot];
       s.cap.groupViews[s.cap.groupSelection->slot] = s.cap.groupSelection;
     }
   }
@@ -110,7 +112,109 @@ namespace ppv
       const float height =
         (m.views & pprf::Table) ? std::clamp(rect.height * 0.42f, 110.0f, 320.0f) : std::max(90.0f, rect.height - 131);
       const plUiRect plot(x, y, width, height);
-      if (presentation == pprf::Grid)
+      if (presentation == pprf::PointsXY || presentation == pprf::Links)
+      {
+        const auto frame = s.Frames()[s.selLast].frame.frameIndex;
+        const auto point = lower(frame);
+        if (point == samples.end() || point->frame != frame)
+        {
+          Text(plot, "No observation here. Choose Prev or Next for the selected row.", 13, t.m_TextDim);
+        }
+        else if (presentation == pprf::PointsXY)
+        {
+          const float w = std::max(1.0f, plot.width - 32);
+          const float h = std::max(1.0f, plot.height - 32);
+          b.AddRect(plot, t.m_Surface);
+          b.AddRect(plUiRect(plot.x + 16 + w / 2, plot.y, 1, plot.height), t.m_Line);
+          b.AddRect(plUiRect(plot.x, plot.y + 16 + h / 2, plot.width, 1), t.m_Line);
+          const auto location = [&](const auto& sample, std::size_t row, float radius)
+          {
+            const float px = static_cast<float>(group.Value(sample, row, 1));
+            const float py = static_cast<float>(group.Value(sample, row, 2));
+            return plUiRect(plot.x + 16 + px * w - radius, plot.y + 16 + (1 - py) * h - radius, radius * 2, radius * 2);
+          };
+          // Unconnected samples never imply motion through an unobserved interval.
+          auto trail = point;
+          for (int i = 0; i < 128 && trail != samples.begin(); ++i)
+          {
+            --trail;
+            if (trail->frame < s.Frames()[s.selFirst].frame.frameIndex)
+            {
+              break;
+            }
+            if (group.Value(*trail, m_Row, 0))
+            {
+              b.AddRect(location(*trail, m_Row, 3), t.m_TextDim, 2);
+            }
+          }
+          for (std::size_t i = 0; i < d.rows.size(); ++i)
+          {
+            if (!group.Value(*point, i, 0))
+            {
+              continue;
+            }
+            const auto hit = location(*point, i, 9);
+            bool hovered = false;
+            if (m_Ui.ButtonBehavior(m_Ui.GetId(0x50000000ull + i), hit, &hovered))
+            {
+              m_Row = i;
+            }
+            b.AddRect(hit, m_Row == i ? t.m_Accent : GroupKeyColor(i), 7);
+            if (hovered)
+            {
+              HoverCard(d.rows[i], std::format("{} {:.4f}", d.metrics[1].name, group.Value(*point, i, 1)),
+                std::format("{} {:.4f}", d.metrics[2].name, group.Value(*point, i, 2)));
+            }
+          }
+        }
+        else
+        {
+          // Directed adjacency matrix. Rows are origins, columns are destinations.
+          const float side = std::min(plot.height, plot.width * 0.55f) / static_cast<float>(d.rows.size());
+          const float left = plot.x + side * static_cast<float>(d.rows.size()) + 12;
+          for (std::size_t i = 0; i < d.rows.size(); ++i)
+          {
+            const auto mask = static_cast<unsigned>(group.Value(*point, i, 0));
+            for (std::size_t j = 0; j < d.rows.size(); ++j)
+            {
+              const bool linked = (mask & (1u << j)) != 0;
+              const plUiRect tile(plot.x + side * static_cast<float>(j), plot.y + side * static_cast<float>(i),
+                std::max(1.0f, side - 1), std::max(1.0f, side - 1));
+              bool hovered = false;
+              if (m_Ui.ButtonBehavior(m_Ui.GetId(0x51000000ull + 16 * i + j), tile, &hovered))
+              {
+                m_Row = linked ? j : i;
+              }
+              const auto base = m_Row == i ? t.m_Raised : t.m_Surface;
+              const auto active = group.Value(*point, i, 1) ? t.m_Warning : t.m_Accent;
+              b.AddRect(tile, linked ? active : base);
+              if (hovered)
+              {
+                HoverCard(d.rows[i], std::format("{} {}", linked ? "To" : "No link to", d.rows[j]), "Click a link to follow it");
+              }
+            }
+          }
+          const float span = plot.x + plot.width - left;
+          Text(plUiRect(left, plot.y, span, 22), "Source rows / destination columns", 12, t.m_TextDim);
+          Text(plUiRect(left, plot.y + 24, span, 22), d.rows[m_Row], 14, t.m_Accent);
+          Text(plUiRect(left, plot.y + 48, span, 22), std::format("{} {:.0f}", d.metrics[1].name, group.Value(*point, m_Row, 1)), 12,
+            t.m_Text);
+          if (plot.height >= 110)
+          {
+            const auto mask = static_cast<unsigned>(group.Value(*point, m_Row, 0));
+            std::string targets;
+            for (std::size_t j = 0; j < d.rows.size(); ++j)
+            {
+              if (mask & (1u << j))
+              {
+                targets += "  " + d.rows[j];
+              }
+            }
+            Text(plUiRect(left, plot.y + 74, span, 22), targets.empty() ? "No outgoing links" : "To" + targets, 12, t.m_TextDim);
+          }
+        }
+      }
+      else if (presentation == pprf::Grid)
       {
         const auto frame = s.Frames()[s.selLast].frame.frameIndex;
         const auto field = std::lower_bound(
@@ -260,9 +364,49 @@ namespace ppv
       }
     }
     auto& filter = m_GroupFilters[group.slot];
+    auto& nonzero = m_Nonzero[group.slot];
     const bool showFilter = (m.views & pprf::Table) && width > 430 && d.rows.size() > 1;
     const float filterWidth = showFilter ? 180.0f : 0.0f;
-    Text(plUiRect(x, y, width - filterWidth, 23), coverage, 12, partial || group.evicted ? t.m_Warning : t.m_TextDim);
+    float right = x + width - filterWidth - 8;
+    if ((m.views & pprf::Table) && width > 680)
+    {
+      if (showFilter && ToolButtonRight(right, y, nonzero ? "Show all" : "Nonzero"))
+      {
+        nonzero = !nonzero;
+        m_GroupScroll = 0;
+      }
+      const bool next = ToolButtonRight(right, y, "Next");
+      const bool prev = ToolButtonRight(right, y, "Prev");
+      if (prev || next)
+      {
+        auto it = cursor;
+        if (next && present)
+        {
+          ++it;
+        }
+        while (prev ? it != samples.begin() : it != samples.end())
+        {
+          if (prev)
+          {
+            --it;
+          }
+          if (group.Value(*it, m_Row, m_Metric) > 0)
+          {
+            const auto slot = s.SlotOfFrame(it->frame);
+            if (slot < s.FrameCount() && s.Frames()[slot].frame.frameIndex == it->frame)
+            {
+              SelectFrames(slot, slot);
+              break;
+            }
+          }
+          if (next)
+          {
+            ++it;
+          }
+        }
+      }
+    }
+    Text(plUiRect(x, y, right - x, 23), coverage, 12, partial || group.evicted ? t.m_Warning : t.m_TextDim);
     if (showFilter)
     {
       plUiTextEditOptions options;
@@ -272,6 +416,22 @@ namespace ppv
         m_Ui, m_Ui.GetId(0x4D000000ull + group.slot), plUiRect(x + width - filterWidth, y, filterWidth, 24), filter, options);
     }
     y += 28;
+    // A single observation exposes every supported value without losing the
+    // current row or navigating away from the evidence frame.
+    if (present && first == last && (m.views & pprf::Table) && width > 680 && y + 88 < rect.y + rect.height)
+    {
+      const float span = width / static_cast<float>(d.metrics.size());
+      for (std::size_t i = 0; i < d.metrics.size(); ++i)
+      {
+        if (d.metrics[i].Supported())
+        {
+          const float left = x + span * static_cast<float>(i);
+          Text(plUiRect(left, y, span - 4, 18), d.metrics[i].name, 11, t.m_TextDim);
+          Mono(plUiRect(left, y + 18, span - 4, 18), std::format("{:.8g}", group.Value(*cursor, m_Row, i)), 12, t.m_Accent);
+        }
+      }
+      y += 40;
+    }
     if (!(m.views & pprf::Table) || y + 30 > rect.y + rect.height)
     {
       return;
@@ -298,14 +458,27 @@ namespace ppv
     y += 28;
     const plUiRect body(x, y, width, std::max(1.0f, rect.y + rect.height - y - 8));
     const std::string_view query(filter.m_sText.c_str(), filter.m_sText.size());
-    const auto visible = [&](const auto& name) { return !showFilter || ContainsNoCase(name, query); };
-    const auto matches = std::count_if(d.rows.begin(), d.rows.end(), visible);
-    const float content = static_cast<float>(matches) * 30;
-    if (initialRow != m_Row && visible(d.rows[m_Row]))
+    const auto visible = [&](std::size_t row)
+    { return (!nonzero || width <= 680 || stats[row].peak > 0) && (!showFilter || ContainsNoCase(d.rows[row], query)); };
+    std::size_t matches = 0;
+    std::size_t before = 0;
+    for (std::size_t i = 0; i < d.rows.size(); ++i)
     {
-      const auto before = std::count_if(d.rows.begin(), d.rows.begin() + m_Row, visible);
+      if (visible(i))
+      {
+        ++matches;
+        if (i < m_Row)
+        {
+          ++before;
+        }
+      }
+    }
+    const float content = static_cast<float>(matches) * 30;
+    if ((m_RevealGroupRow || initialRow != m_Row) && visible(m_Row))
+    {
       m_GroupScroll = 30.0f * static_cast<float>(before);
     }
+    m_RevealGroupRow = false;
     if (!matches)
     {
       Text(body, "No matching rows", 12, t.m_TextDim);
@@ -316,7 +489,7 @@ namespace ppv
     float top = m_Ui.BeginScrollArea(m_Ui.GetId("GroupRows"), body, content, m_GroupScroll, false);
     for (std::size_t i = 0; i < d.rows.size(); ++i)
     {
-      if (!visible(d.rows[i]))
+      if (!visible(i))
       {
         continue;
       }
@@ -325,6 +498,8 @@ namespace ppv
       if (m_Ui.ButtonBehavior(m_Ui.GetId(0x4C000000ull + i), row, &hovered))
       {
         m_Row = i;
+        // Match the visible row anchor used by file replay on the next layout.
+        m_RevealGroupRow = true;
       }
       if (i == m_Row || hovered)
       {
