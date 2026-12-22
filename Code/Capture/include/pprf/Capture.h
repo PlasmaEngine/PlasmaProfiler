@@ -3,6 +3,7 @@
 // In-memory model of one PPRF capture: everything a .plprof file or a live stream contains, indexed by frame.
 
 #include <pprf/Codec.h>
+#include <pprf/Groups.h>
 
 #include <array>
 #include <filesystem>
@@ -46,6 +47,7 @@ namespace pprf
 
     /// Decodes a stream chunk. A trailing partial packet is kept and completed by the next call.
     DecodeResult Feed(std::span<const std::uint8_t> bytes);
+    bool HasPartialPacket() const { return !m_pending.empty() || m_discardRemaining != 0; }
 
     const Hello& GetHello() const { return m_hello; }
     bool HasHello() const { return m_hasHello; }
@@ -63,6 +65,10 @@ namespace pprf
 
     const std::vector<FrameRecord>& GetFrames() const { return m_frames; }
     const FrameRecord* FindFrame(std::uint64_t frameIndex) const;
+    const std::vector<Group>& GetGroups() const { return m_groups; }
+    std::uint64_t SkippedGroups() const { return m_skippedGroups; }
+    std::optional<GroupSelection> groupSelection; // local file hint, never applied from live input
+    std::array<std::optional<GroupSelection>, 8> groupViews{}; // last metric/row per visited slot
 
     const std::vector<Marker>& GetMarkers() const { return m_markers; }
     const std::vector<Hitch>& GetHitches() const { return m_hitches; }
@@ -83,6 +89,7 @@ namespace pprf
 
     // Sink
     void OnHello(const Hello& p) override;
+    void OnGroup(std::span<const std::uint8_t> payload) override;
     void OnGoodbye() override;
     void OnStrings(std::span<const StringEntry> entries) override;
     void OnThreads(std::span<const ThreadEntry> entries) override;
@@ -107,6 +114,10 @@ namespace pprf
     void Count(PacketType type) { ++m_packetCounts[static_cast<std::uint8_t>(type)]; }
 
     Hello m_hello;
+    void EncodeGroups(Writer& writer) const;
+    bool ReadGroup(std::span<const std::uint8_t> payload);
+    std::vector<Group> m_groups;
+    std::uint64_t m_skippedGroups = 0;
     bool m_hasHello = false;
     bool m_hasGoodbye = false;
 
@@ -131,5 +142,6 @@ namespace pprf
 
     std::array<std::uint64_t, 256> m_packetCounts = {};
     std::vector<std::uint8_t> m_pending; // partial packet carried over between Feed calls
+    std::size_t m_discardRemaining = 0;
   };
 } // namespace pprf

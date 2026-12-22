@@ -150,6 +150,9 @@ namespace ppv
         float v = kNaN;
         for (std::size_t i = i0; i < i1 && i < n; ++i)
         {
+          if (m_Page == Page::Producer && (std::isnan(ps.values[i]) ||
+              (i && s.Frames()[first + i].frame.frameIndex - s.Frames()[first + i - 1].frame.frameIndex > 1)))
+            gap = true;
           if (!std::isnan(ps.values[i]) && (std::isnan(v) || ps.values[i] > v))
             v = ps.values[i];
         }
@@ -164,7 +167,8 @@ namespace ppv
         {
           flush();
           const plUiVec2 bridge[] = {last, point};
-          b.AddDashedPolyline(std::span(bridge), bridgeColor, 1.0f, 3.0f, 3.0f);
+          if (m_Page != Page::Producer)
+            b.AddDashedPolyline(std::span(bridge), bridgeColor, 1.0f, 3.0f, 3.0f);
         }
         gap = false;
         points.push_back(point);

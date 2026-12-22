@@ -85,6 +85,8 @@ void plp_config_defaults(plp_config* config);
 
 /* Starts profiling. The calling thread becomes the main thread. Returns 0 on success, -1 when the capture file cannot be
    created, none of the ten ports from listen_port can be opened, or profiling already runs.
+   TCP is unauthenticated. The default listener binds to 127.0.0.1. Only on a trusted
+   network, compile the SDK with PLP_ALLOW_REMOTE=1 to restore all-interface binding.
 
    A connected viewer controls what it is sent, never what goes to the capture file:
    - Stop capture (Unsubscribe) stops sending frames and markers until Start capture (Subscribe);
@@ -113,6 +115,71 @@ void plp_scope_end(void);
 
 /* Sets a counter for the current frame (last value in a frame wins). */
 void plp_counter(const char* name, double value);
+
+/* Declarative groups. Each metric defines a tab over the same closed set of rows.
+   No per-frame strings. Use public static labels, never identifiers or payloads.
+   Namespaced id (e.g. "example.work"), title, dimension, rows and metric names
+   are 1..40 printable ASCII bytes. Order and names are stable within a revision. */
+#define PLP_FRAME_METRICS_VERSION 1
+enum { PLP_MAX_GROUPS = 8, PLP_MAX_ROWS = 16, PLP_MAX_METRICS = 4 };
+typedef enum { PLP_DELTA_U32 = 1, PLP_GAUGE_F32 = 2 } plp_metric_kind;
+typedef enum { PLP_COUNT = 1, PLP_BYTES = 2, PLP_MS = 3, PLP_RATIO = 4 } plp_unit;
+/* Optional presentations augment CHART | TABLE. Pick at most one per metric.
+   REFERENCE compares a gauge with the next gauge (same unit).
+   LANES columns are count gauges, exactly 0 or 1, at most one set per row.
+   A row is a stable subject, each column a named state. All zero means idle.
+   STACKED adds the rows of this metric at each observed frame. Supply disjoint
+   contributions with the same time basis. No implicit rates or interpolation. */
+/* HEATMAP displays peak intensity per row and time bucket. Zero is observed,
+   missing samples remain gaps. Readers without this hint retain chart/table. */
+enum { PLP_CHART = 1, PLP_TABLE = 2, PLP_REFERENCE = 4, PLP_LANES = 8, PLP_STACKED = 16, PLP_HEATMAP = 32, PLP_GRID = 64 };
+/* Optional scalar grid transfer function. Keep raw power, display three
+   decades below the maximum. This modifier has no meaning on its own. */
+enum { PLP_LOG_POWER = 128 };
+/* Exact presentation code, not a flag to combine with other hints. The
+   final count gauge stores zero for roots or an earlier row's 1-based index.
+   Emit rows in preorder. Readers without this hint still show the table. */
+enum { PLP_PARENT = 132 };
+/* Exact presentation codes, combined only with CHART | TABLE. First gauge
+   column only. XY takes presence (0/1), normalized X and Y. LINKS takes
+   outgoing row bits (bit zero is row zero) and an activity count. */
+#define PLP_RELATIONAL_VIEWS 1
+enum { PLP_XY = 136, PLP_LINKS = 144 };
+/* A count gauge named by the destination group ID. Zero means no match.
+   Other values select a one-based row at the exact same retained frame. */
+#define PLP_ROW_LINK 148
+/* Adjacent start and duration gauges in producer-local milliseconds.
+   Zero duration means no interval. The origin need not be the SDK clock. */
+#define PLP_INTERVAL 152
+typedef struct {
+  const char* name;
+  plp_metric_kind kind;
+  plp_unit unit;
+  uint8_t views;
+} plp_metric_desc;
+typedef struct {
+  const char* id;
+  uint32_t revision; /* positive */
+  const char* title;
+  const char* dimension;
+  uint32_t row_count, metric_count;
+  const char* rows[PLP_MAX_ROWS];
+  plp_metric_desc metrics[PLP_MAX_METRICS];
+} plp_group_desc;
+typedef union { uint32_t delta; float gauge; } plp_value;
+typedef uint64_t plp_group;
+
+/* Copies the descriptor. Returns 0 on invalid input, conflict or capacity.
+   Register again after plp_init. A handle lasts until shutdown. */
+plp_group plp_register_group(const plp_group_desc* desc);
+/* One complete row-major matrix per group per current SDK frame, before plp_frame.
+   Gauges are nonnegative, finite and <= 1e12. Returns 1 if staged, 0 if
+   rejected or rate limited. Live delivery may still drop under backpressure. */
+int plp_group_sample(plp_group group, const plp_value* values, uint32_t count);
+/* One gauge, one row. Publishes a peak summary and row-major nonnegative
+   scalar field in one admission. Width/height <= 64, total <= 512 cells. */
+int plp_group_grid(plp_group group, uint32_t width, uint32_t height, const float* cells, uint32_t count);
+uint64_t plp_group_live_drops(void);
 
 /* Adds a marker at the current time, e.g. "Level loaded". */
 void plp_marker(plp_marker_category category, const char* text);

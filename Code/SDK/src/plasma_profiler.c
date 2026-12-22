@@ -102,6 +102,7 @@ enum
   PPRF_MEMORY = 9,
   PPRF_MARKER = 10,
   PPRF_HITCH = 11,
+  PPRF_GROUP = 19,
   PPRF_SUBSCRIBE = 64,
   PPRF_UNSUBSCRIBE = 65,
   PPRF_SET_THRESHOLD = 66,
@@ -554,6 +555,338 @@ static struct
 #endif
 } net = {.lock = PLP_LOCK_INIT, .listener = PLP_INVALID_SOCKET, .client = PLP_INVALID_SOCKET};
 
+/* Group packets use a private, bounded dictionary. Group state is guarded by
+   g.lock. Only the live cursor and drop count also require net.lock. */
+typedef struct
+{
+  plp_group handle;
+  char id[41];
+  uint8_t descriptor[1024]; /* 23 strings of <= 41 bytes including length + fixed fields */
+  size_t size;
+  uint32_t rows, metrics;
+  plp_metric_kind kinds[PLP_MAX_METRICS];
+  uint32_t lanes;
+  uint32_t has_parent;
+  uint32_t relation;
+  uint32_t row_links;
+  int grid;
+  struct
+  {
+    uint64_t frame;
+    uint8_t bytes[2304]; /* matrix plus optional 512-cell field and framing */
+    size_t size;
+  } sample[2]; /* plp_frame flushes the previous frame */
+} plp_group_state;
+
+static struct
+{
+  plp_group_state groups[PLP_MAX_GROUPS];
+  uint32_t count, live_cursor, file_cursor;
+  uint64_t live_drops, rate_start;
+  uint32_t rate_bytes;
+} tabs;
+static plp_group next_group_handle;
+
+static int plp_valid_label(const char* s, int is_id)
+{
+  size_t i;
+  int dot = 0;
+  if (!s || !*s || *s == ' ')
+    return 0;
+  for (i = 0; i <= 40 && s[i]; ++i)
+  {
+    const char c = s[i];
+    if (c < 32 || c > 126)
+      return 0;
+    if (is_id && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '_' && c != '-')
+    {
+      if (c != '.' || !i || s[i - 1] == '.')
+        return 0;
+      dot = 1;
+    }
+  }
+  return i <= 40 && s[i - 1] != ' ' && (!is_id || (dot && s[i - 1] != '.'));
+}
+
+plp_group plp_register_group(const plp_group_desc* d)
+{
+  plp_group_state temp = {0};
+  plp_buffer b = {temp.descriptor, 0, sizeof(temp.descriptor)};
+  uint32_t i, j;
+  plp_group result = 0;
+  if (!d || !d->revision || !plp_valid_label(d->id, 1) || !plp_valid_label(d->title, 0) ||
+      !plp_valid_label(d->dimension, 0) || !d->row_count || d->row_count > PLP_MAX_ROWS ||
+      !d->metric_count || d->metric_count > PLP_MAX_METRICS)
+    return 0;
+
+  plp_begin_packet(&b, PPRF_GROUP, 0);
+  plp_u8(&b, 1); /* grammar */
+  plp_u8(&b, 1); /* definition */
+  plp_u8(&b, 0); /* group slot, patched under lock */
+  plp_u32(&b, d->revision);
+  plp_str(&b, d->id);
+  plp_str(&b, d->title);
+  plp_str(&b, d->dimension);
+  plp_u8(&b, (uint8_t)d->row_count);
+  plp_u8(&b, (uint8_t)d->metric_count);
+  for (i = 0; i < d->row_count; ++i)
+  {
+    if (!plp_valid_label(d->rows[i], 0))
+      return 0;
+    for (j = 0; j < i; ++j)
+      if (!strcmp(d->rows[j], d->rows[i]))
+        return 0;
+    plp_str(&b, d->rows[i]);
+  }
+  for (i = 0; i < d->metric_count; ++i)
+  {
+    const plp_metric_desc* m = &d->metrics[i];
+    if (!plp_valid_label(m->name, 0) || (m->kind != PLP_DELTA_U32 && m->kind != PLP_GAUGE_F32) ||
+        m->unit < PLP_COUNT || m->unit > PLP_RATIO || !m->views)
+      return 0;
+    if (m->views > (PLP_CHART | PLP_TABLE))
+    {
+      if ((m->views & (PLP_CHART | PLP_TABLE)) != (PLP_CHART | PLP_TABLE))
+        return 0;
+      switch (m->views & ~(PLP_CHART | PLP_TABLE))
+      {
+        case PLP_ROW_LINK:
+          if (m->kind != PLP_GAUGE_F32 || m->unit != PLP_COUNT || !plp_valid_label(m->name, 1) ||
+              !strcmp(m->name, d->id) || temp.row_links)
+          {
+            return 0;
+          }
+          temp.row_links = 1u << i;
+          break;
+        case PLP_XY:
+        case PLP_LINKS:
+        {
+          const int xy = m->views == (PLP_XY | PLP_CHART | PLP_TABLE);
+          if (i != 0 || m->kind != PLP_GAUGE_F32 || m->unit != PLP_COUNT || d->metric_count < (xy ? 3u : 2u) ||
+              d->metrics[1].kind != PLP_GAUGE_F32 || d->metrics[1].unit != (xy ? PLP_RATIO : PLP_COUNT) ||
+              (xy && (d->metrics[2].kind != PLP_GAUGE_F32 || d->metrics[2].unit != PLP_RATIO)))
+          {
+            return 0;
+          }
+          temp.relation = xy ? PLP_XY : PLP_LINKS;
+          break;
+        }
+        case PLP_PARENT:
+          if (i + 1 != d->metric_count || m->kind != PLP_GAUGE_F32 || m->unit != PLP_COUNT)
+          {
+            return 0;
+          }
+          temp.has_parent = 1;
+          break;
+        case PLP_INTERVAL:
+          if (i + 1 >= d->metric_count || m->kind != PLP_GAUGE_F32 || m->unit != PLP_MS ||
+              d->metrics[i + 1].kind != PLP_GAUGE_F32 || d->metrics[i + 1].unit != PLP_MS)
+          {
+            return 0;
+          }
+          break;
+        case PLP_REFERENCE:
+          if (i + 1 >= d->metric_count || m->kind != PLP_GAUGE_F32 ||
+              d->metrics[i + 1].kind != PLP_GAUGE_F32 || d->metrics[i + 1].unit != m->unit)
+            return 0;
+          break;
+        case PLP_LANES:
+          if (m->kind != PLP_GAUGE_F32 || m->unit != PLP_COUNT)
+            return 0;
+          temp.lanes |= 1u << i;
+          break;
+        case PLP_GRID:
+        case PLP_GRID | PLP_LOG_POWER:
+          if (d->row_count != 1 || d->metric_count != 1 || m->kind != PLP_GAUGE_F32)
+          {
+            return 0;
+          }
+          temp.grid = 1;
+          break;
+        case PLP_STACKED:
+        case PLP_HEATMAP:
+          break;
+        default:
+          return 0;
+      }
+    }
+    for (j = 0; j < i; ++j)
+      if (!strcmp(d->metrics[j].name, m->name))
+        return 0;
+    plp_str(&b, m->name);
+    plp_u8(&b, (uint8_t)m->kind);
+    plp_u8(&b, (uint8_t)m->unit);
+    plp_u8(&b, m->views);
+    temp.kinds[i] = m->kind;
+  }
+  plp_end_packet(&b, 0);
+  temp.rows = d->row_count;
+  temp.metrics = d->metric_count;
+  temp.size = b.size;
+  memcpy(temp.id, d->id, strlen(d->id) + 1);
+  plp_lock_acquire(&g.lock);
+  if (g.running)
+  {
+    for (i = 0; i < tabs.count && strcmp(tabs.groups[i].id, d->id); ++i)
+    {
+    }
+    temp.descriptor[PPRF_HEADER_SIZE + 2] = (uint8_t)i;
+    if (i < tabs.count)
+    {
+      if (tabs.groups[i].size == b.size && !memcmp(tabs.groups[i].descriptor, temp.descriptor, b.size))
+        result = tabs.groups[i].handle;
+    }
+    else if (tabs.count < PLP_MAX_GROUPS)
+    {
+      result = temp.handle = ++next_group_handle;
+      tabs.groups[tabs.count++] = temp;
+    }
+  }
+  plp_lock_release(&g.lock);
+  return result;
+}
+
+static int plp_submit_matrix(plp_group handle, const plp_value* values, uint32_t count,
+  const float* cells, uint32_t width, uint32_t height)
+{
+  uint32_t i, j, slot;
+  plp_group_state* group;
+  uint32_t active_row = PLP_MAX_ROWS;
+  plp_buffer b;
+  int ok = 0;
+  if (!handle || !values)
+    return 0;
+  plp_lock_acquire(&g.lock);
+  for (i = 0; i < tabs.count && tabs.groups[i].handle != handle; ++i)
+  {
+  }
+  if (!g.running || i == tabs.count)
+    goto done;
+  group = &tabs.groups[i];
+  if (group->grid != (cells != NULL))
+  {
+    goto done;
+  }
+  slot = (uint32_t)(g.frame_index & 1);
+  if (count != group->rows * group->metrics || group->sample[slot].frame == g.frame_index)
+    goto done;
+  if (g.frame_begin_us - tabs.rate_start >= 1000000)
+  {
+    tabs.rate_start = g.frame_begin_us;
+    tabs.rate_bytes = 0;
+  }
+  b.data = group->sample[slot].bytes;
+  b.capacity = sizeof(group->sample[slot].bytes);
+  b.size = 0;
+  plp_begin_packet(&b, PPRF_GROUP, 0);
+  plp_u8(&b, 1);
+  plp_u8(&b, 2); /* complete frame sample */
+  plp_u8(&b, (uint8_t)i);
+  plp_u64(&b, g.frame_index);
+  for (j = 0; j < count; ++j)
+  {
+    if (group->kinds[j % group->metrics] == PLP_DELTA_U32)
+      plp_u32(&b, values[j].delta);
+    else
+    {
+      float v = values[j].gauge;
+      if (!(v >= 0 && v <= 1e12f))
+        goto done;
+      if ((group->lanes & (1u << (j % group->metrics))) && v != 0.0f)
+      {
+        if (v != 1.0f || active_row == j / group->metrics)
+          goto done;
+        active_row = j / group->metrics;
+      }
+      if ((group->row_links & (1u << (j % group->metrics))) &&
+          (v > PLP_MAX_ROWS || v != (float)(uint32_t)v))
+      {
+        goto done;
+      }
+      if (group->relation == PLP_XY && j % group->metrics < 3 &&
+          (v > 1 || (j % group->metrics == 0 && v != 0 && v != 1)))
+      {
+        goto done;
+      }
+      if (group->relation == PLP_LINKS && j % group->metrics < 2 &&
+          (v >= (float)(1u << (j % group->metrics == 0 ? group->rows : 24)) || v != (float)(uint32_t)v))
+      {
+        goto done;
+      }
+      if (group->has_parent && (j + 1) % group->metrics == 0 &&
+          (v > (float)(j / group->metrics) || v != (float)(uint32_t)v))
+      {
+        goto done;
+      }
+      plp_f32(&b, v);
+    }
+  }
+  plp_end_packet(&b, 0);
+  if (cells)
+  {
+    const size_t offset = b.size;
+    plp_begin_packet(&b, PPRF_GROUP, 0);
+    plp_u8(&b, 1);
+    plp_u8(&b, 5);
+    plp_u8(&b, (uint8_t)i);
+    plp_u64(&b, g.frame_index);
+    plp_u8(&b, (uint8_t)width);
+    plp_u8(&b, (uint8_t)height);
+    for (j = 0; j < width * height; ++j)
+    {
+      plp_f32(&b, cells[j]);
+    }
+    plp_end_packet(&b, offset);
+  }
+  if (tabs.rate_bytes + b.size > 256u * 1024u)
+    goto done;
+  tabs.rate_bytes += (uint32_t)b.size;
+  group->sample[slot].frame = g.frame_index;
+  group->sample[slot].size = b.size;
+  ok = 1;
+done:
+  plp_lock_release(&g.lock);
+  return ok;
+}
+
+int plp_group_sample(plp_group handle, const plp_value* values, uint32_t count)
+{
+  return plp_submit_matrix(handle, values, count, NULL, 0, 0);
+}
+
+int plp_group_grid(plp_group handle, uint32_t width, uint32_t height, const float* cells, uint32_t count)
+{
+  uint32_t i;
+  plp_value peak = {0};
+  if (!cells || !width || !height || width > 64 || height > 64 || count > 512 || width * height != count)
+  {
+    return 0;
+  }
+
+  for (i = 0; i < count; ++i)
+  {
+    if (!(cells[i] >= 0 && cells[i] <= 1e12f))
+    {
+      return 0;
+    }
+    if (cells[i] > peak.gauge)
+    {
+      peak.gauge = cells[i];
+    }
+  }
+
+  return plp_submit_matrix(handle, &peak, 1, cells, width, height);
+}
+
+uint64_t plp_group_live_drops(void)
+{
+  uint64_t result;
+  plp_lock_acquire(&g.lock);
+  result = tabs.live_drops;
+  plp_lock_release(&g.lock);
+  return result;
+}
+
 /* ---- strings (g.lock held) ---- */
 
 static uint32_t plp_hash(const char* s)
@@ -682,7 +1015,7 @@ static void plp_encode_hello(plp_buffer* b, uint64_t first_frame, uint8_t detail
   plp_u8(b, 0); /* GPU count */
   plp_u8(b, detail);
   plp_str(b, "PlasmaProfilerSdk " PLP_SDK_VERSION_STRING); /* producer: optional trailing field, older readers skip it */
-  plp_u32(b, (1u << (PPRF_HITCH + 1)) - 2u); /* Hello through Hitch, IDs 1..11 */
+  plp_u32(b, ((1u << (PPRF_HITCH + 1)) - 2u) | (1u << PPRF_GROUP));
   plp_u32(b, (1u << (PPRF_SUBSCRIBE - 64)) | (1u << (PPRF_UNSUBSCRIBE - 64)) |
              (1u << (PPRF_SET_THRESHOLD - 64)) | (1u << (PPRF_BOOKMARK - 64)));
   plp_end_packet(b, p);
@@ -1513,9 +1846,45 @@ static void plp_write_file(const uint8_t* bytes, size_t count)
     g.stats.bytes_written += count;
 }
 
+/* Always admit core frames first. Keep at least half the outbox free when
+   adding optional data. Retry deferred definitions before any dependent row. */
+static int plp_queue_optional(const uint8_t* bytes, size_t size)
+{
+  if (net.outbox.size + size > g.config.max_outbox_bytes / 2 || !plp_reserve(&net.outbox, size))
+    return 0;
+  plp_bytes(&net.outbox, bytes, size);
+  return 1;
+}
+
+static void plp_flush_groups(uint64_t frame, int live)
+{
+  uint32_t i;
+  uint32_t* cursor = live ? &tabs.live_cursor : &tabs.file_cursor;
+  const unsigned slot = (unsigned)(frame & 1);
+  while (*cursor < tabs.count)
+  {
+    const plp_group_state* group = &tabs.groups[*cursor];
+    if (!live)
+      plp_write_file(group->descriptor, group->size);
+    else if (!plp_queue_optional(group->descriptor, group->size))
+      break;
+    ++*cursor;
+  }
+  for (i = 0; i < tabs.count; ++i)
+  {
+    const plp_group_state* group = &tabs.groups[i];
+    if (group->sample[slot].frame != frame)
+      continue;
+    if (!live)
+      plp_write_file(group->sample[slot].bytes, group->sample[slot].size);
+    else if (i >= *cursor || !plp_queue_optional(group->sample[slot].bytes, group->sample[slot].size))
+      ++tabs.live_drops;
+  }
+}
+
 /* Queues encoded bytes for the connected viewer, unless it unsubscribed. The first queue after a connect starts with
    the handshake, the first one after a resubscribe with the metadata held back meanwhile. */
-static void plp_queue_live(const uint8_t* bytes, size_t count, int is_frame)
+static void plp_queue_live(const uint8_t* bytes, size_t count, uint64_t frame)
 {
   plp_lock_acquire(&net.lock);
 
@@ -1532,6 +1901,7 @@ static void plp_queue_live(const uint8_t* bytes, size_t count, int is_frame)
       }
       net.needs_handshake = 0;
       net.needs_resync = 0;
+      tabs.live_cursor = 0;
 
       plp_encode_threads(&handshake);
       plp_encode_strings(&handshake, 1, g.strings_sent);
@@ -1539,10 +1909,14 @@ static void plp_queue_live(const uint8_t* bytes, size_t count, int is_frame)
       free(handshake.data);
     }
 
-    if (is_frame && net.outbox.size + count > g.config.max_outbox_bytes)
+    if (frame && net.outbox.size + count > g.config.max_outbox_bytes)
       ++g.stats.frames_dropped;
     else
+    {
       plp_bytes(&net.outbox, bytes, count);
+      if (frame && tabs.count)
+        plp_flush_groups(frame, 1);
+    }
   }
 
   plp_lock_release(&net.lock);
@@ -1602,6 +1976,8 @@ static void plp_flush_locked(const plp_frame_info* frame, uint8_t marker_categor
   }
 
   plp_write_file(b->data, b->size);
+  if (frame && g.file && tabs.count)
+    plp_flush_groups(frame->index, 0);
 
   if (!connected)
     return;
@@ -1609,9 +1985,9 @@ static void plp_flush_locked(const plp_frame_info* frame, uint8_t marker_categor
   /* metadata is never dropped for a slow viewer (a stopped one gets it again on resubscribe), frames may be */
   plp_queue_live(b->data, metadata_size, 0);
   if (live && frame)
-    plp_queue_live(live->data, live->size, 1);
+    plp_queue_live(live->data, live->size, frame->index);
   else
-    plp_queue_live(b->data + metadata_size, b->size - metadata_size, frame != NULL);
+    plp_queue_live(b->data + metadata_size, b->size - metadata_size, frame ? frame->index : 0);
 }
 
 /* ---- live server ---- */
@@ -1868,7 +2244,11 @@ static int plp_start_server(uint16_t port)
 
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
+#if defined(PLP_ALLOW_REMOTE) && PLP_ALLOW_REMOTE
     address.sin_addr.s_addr = htonl(INADDR_ANY);
+#else
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#endif
     address.sin_port = htons(candidate);
 
     if (bind(net.listener, (struct sockaddr*)&address, sizeof(address)) == 0 && listen(net.listener, 1) == 0)
@@ -1974,6 +2354,7 @@ int plp_init(const plp_config* config)
   }
 
   g.config = *config;
+  memset(&tabs, 0, sizeof(tabs));
   snprintf(g.app_name, sizeof(g.app_name), "%s", config->app_name ? config->app_name : "Application");
   snprintf(g.platform, sizeof(g.platform), "%s", config->platform ? config->platform : plp_os_name());
   g.config.app_name = g.app_name;

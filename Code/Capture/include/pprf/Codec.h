@@ -73,6 +73,7 @@ namespace pprf
     virtual ~Sink() = default;
 
     virtual void OnHello(const Hello&) {}
+    virtual void OnGroup(std::span<const std::uint8_t> /*payload*/) {}
     virtual void OnGoodbye() {}
     virtual void OnStrings(std::span<const StringEntry>) {}
     virtual void OnThreads(std::span<const ThreadEntry>) {}
@@ -120,6 +121,10 @@ namespace pprf
 
   /// Decodes every complete packet in 'bytes' into 'sink' and stops at the first error.
   DecodeResult Decode(std::span<const std::uint8_t> bytes, Sink& sink);
+
+  /// Stream variant. Drain oversized optional packets without retaining their
+  /// body. Carry discardRemaining across reads and require zero at file EOF.
+  DecodeResult DecodeChunk(std::span<const std::uint8_t> bytes, Sink& sink, std::size_t& discardRemaining);
 
   /// Reads a packet header; false when fewer than HeaderSize bytes are given.
   bool ReadHeader(std::span<const std::uint8_t> bytes, PacketHeader& out);

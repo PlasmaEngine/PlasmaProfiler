@@ -125,7 +125,7 @@ TEST(SdkWritesCaptureFile)
   }
 
   CHECK_EQ(capture->GetHello().appName, "SdkTest");
-  CHECK(capture->GetHello().capabilities == 0x1700000ffeull);
+  CHECK(capture->GetHello().capabilities == 0x1700080ffeull);
   CHECK(capture->HasGoodbye());
 
   // frame 1 starts at plp_init, then one frame per PLP_FRAME; shutdown sends the pending and the current frame
@@ -310,7 +310,9 @@ TEST(SdkStreamsLiveOverTcp)
 
   sockaddr_in address = {};
   address.sin_family = AF_INET;
-  address.sin_port = htons(port);
+  plp_stats liveStats{};
+  plp_get_stats(&liveStats);
+  address.sin_port = htons(liveStats.listen_port);
   inet_pton(AF_INET, "127.0.0.1", &address.sin_addr);
   CHECK(connect(s, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
 
@@ -359,7 +361,7 @@ TEST(SdkStreamsLiveOverTcp)
   CHECK(ok);
   CHECK(capture.HasHello());
   CHECK_EQ(capture.GetHello().appName, "LiveTest");
-  CHECK(capture.GetHello().capabilities == 0x1700000ffeull);
+  CHECK(capture.GetHello().capabilities == 0x1700080ffeull);
   CHECK(capture.GetFrames().size() >= 15);
   CHECK(Find(AggregateScopes(capture), "Physics") != nullptr);
 
@@ -436,6 +438,119 @@ namespace
   }
 } // namespace
 
+namespace
+{
+  Socket ConnectToCurrentSdk()
+  {
+    plp_stats stats{};
+    plp_get_stats(&stats);
+    return stats.listen_port ? ConnectToSdk(stats.listen_port, 300) : InvalidSocket;
+  }
+}
+
+TEST(SdkGroupResyncAndReconnect)
+{
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 18136;
+  config.capture_path = "groups-live.plprof";
+  CHECK_EQ(plp_init(&config), 0);
+  const plp_group_desc desc = {"test.lanes", 2, "Queues", "Lane", 1, 1, {"Left"},
+    {{"Done", PLP_DELTA_U32, PLP_COUNT, PLP_CHART | PLP_TABLE}}};
+  plp_group handle = 0;
+  const auto emit = [&]()
+  {
+    for (int i = 0; i < 6; ++i)
+    {
+      const plp_value value{static_cast<std::uint32_t>(plp_frame_index())};
+      CHECK(plp_group_sample(handle, &value, 1));
+      plp_frame();
+    }
+    return SettledBytesSent();
+  };
+  for (int round = 0; round < 2; ++round)
+  {
+    const Socket s = ConnectToCurrentSdk();
+    CHECK(s != InvalidSocket);
+    if (s == InvalidSocket)
+      break;
+    if (!round)
+    {
+      plp_frame();
+      plp_frame(); // live Hello before registration
+      handle = plp_register_group(&desc);
+    }
+    const auto start = emit();
+    std::vector<std::uint8_t> bytes;
+    Writer(bytes).WriteUnsubscribe();
+    SendControl(s, bytes);
+    CHECK_EQ(emit(), start);
+    bytes.clear();
+    Subscribe summary;
+    summary.detail = Detail::Summary;
+    Writer(bytes).Write(summary);
+    SendControl(s, bytes);
+    CHECK(emit() > start);
+    Capture live;
+    for (;;)
+    {
+      char chunk[257];
+      const auto n = recv(s, chunk, sizeof(chunk), 0);
+      if (n <= 0)
+        break;
+      CHECK(live.Feed({reinterpret_cast<const std::uint8_t*>(chunk), static_cast<std::size_t>(n)}).Ok());
+    }
+    CloseSocket(s);
+    for (int i = 0; i < 100 && plp_is_connected(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(live.HasHello());
+    CHECK_EQ(live.GetGroups().size(), 1u);
+    CHECK_EQ(live.SkippedGroups(), 0u);
+    if (!live.GetGroups().empty())
+    {
+      const auto& g = live.GetGroups()[0];
+      CHECK_EQ(g.samples.size(), round ? 12u : 11u);
+      CHECK_EQ(live.GetPacketCounts()[19], g.samples.size() + 2); // initial definition and resync
+      for (const auto& p : g.samples)
+        CHECK_EQ(g.Value(p, 0, 0), static_cast<double>(p.frame));
+      std::printf("  connection %d: %zu group samples, two definitions, zero stopped bytes\n", round + 1, g.samples.size());
+    }
+  }
+  plp_shutdown();
+  const auto file = Capture::Load(config.capture_path);
+  CHECK(file && file->GetGroups().size() == 1 && file->GetGroups()[0].samples.size() == 36);
+
+  config.capture_path = "groups-pressure.plprof";
+  config.max_outbox_bytes = 800;
+  CHECK_EQ(plp_init(&config), 0);
+  const Socket slow = ConnectToCurrentSdk();
+  CHECK(slow != InvalidSocket);
+  auto wide = desc;
+  wide.row_count = 12;
+  const char* labels[] = {"Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Iota", "Kappa", "Lambda", "Mu"};
+  for (int i = 0; i < 12; ++i)
+    wide.rows[i] = labels[i];
+  wide.metric_count = 4;
+  for (int i = 1; i < 4; ++i)
+  {
+    wide.metrics[i] = desc.metrics[0];
+    wide.metrics[i].name = labels[i];
+  }
+  handle = plp_register_group(&wide);
+  plp_value values[48]{};
+  for (int i = 0; i < 12; ++i)
+  {
+    CHECK(plp_group_sample(handle, values, 48));
+    plp_frame();
+  }
+  CHECK(plp_group_live_drops() > 0);
+  if (slow != InvalidSocket)
+    CloseSocket(slow);
+  plp_shutdown();
+  const auto independent = Capture::Load(config.capture_path);
+  CHECK(independent && independent->GetGroups().size() == 1 && independent->GetGroups()[0].samples.size() == 12);
+}
+
 // Stop capture in the viewer sends Unsubscribe: the application must stop sending frames until Subscribe, and a
 // Subscribe at Summary detail sends frames without scopes. The capture file is not affected.
 TEST(SdkHonoursSubscribeOverTcp)
@@ -457,7 +572,7 @@ TEST(SdkHonoursSubscribeOverTcp)
   WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
 
-  const Socket s = ConnectToSdk(port, 300);
+  const Socket s = ConnectToCurrentSdk();
   CHECK(s != InvalidSocket);
   CHECK(plp_is_connected());
 
@@ -572,7 +687,7 @@ TEST(SdkDetailGatesScopeDepth)
   WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
 
-  const Socket s = ConnectToSdk(port, 300);
+  const Socket s = ConnectToCurrentSdk();
   CHECK(s != InvalidSocket);
   {
     std::vector<std::uint8_t> control;
@@ -652,7 +767,7 @@ TEST(SdkFallsBackToTheNextPort)
   sockaddr_in address = {};
   address.sin_family = AF_INET;
   address.sin_port = htons(port);
-  address.sin_addr.s_addr = htonl(INADDR_ANY);
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   CHECK(bind(blocker, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
   CHECK(listen(blocker, 1) == 0);
 
@@ -1003,7 +1118,7 @@ TEST(SdkDetailGatesGpuAndMemory)
   WSAStartup(MAKEWORD(2, 2), &wsa);
 #endif
 
-  const Socket s = ConnectToSdk(port, 300);
+  const Socket s = ConnectToCurrentSdk();
   CHECK(s != InvalidSocket);
 
   const std::uint64_t base = plp_time_us();

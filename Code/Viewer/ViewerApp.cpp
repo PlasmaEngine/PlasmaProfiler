@@ -201,11 +201,34 @@ namespace ppv
       }
     };
     receive(uiWaitMs);
+    if (!options.group.empty())
+    {
+      if (!m_Session)
+        return 1;
+      const auto& groups = m_Session->cap.GetGroups();
+      const auto it = std::find_if(groups.begin(), groups.end(), [&](const auto& g) { return g.desc.id == options.group; });
+      if (it == groups.end() || it->samples.empty())
+        return 1;
+      OpenGroup(static_cast<std::size_t>(it - groups.begin()));
+      if (options.selFirst >= 0)
+        SelectFrames(options.selFirst, std::max(options.selFirst, options.selLast));
+    }
     if (m_Session && m_Session->IsLive())
     {
       plUiLog::Info("Plasma Profiler: live, {} frames kept in {} bytes.", static_cast<std::uint64_t>(m_Session->FrameCount()), static_cast<std::uint64_t>(m_Session->KeptBytes()));
+      plUiLog::Info("Live transport received {} bytes in the initial {} ms window.", m_Session->ReceivedBytes(), uiWaitMs);
       if (bStopCapture)
       {
+        const auto before = m_Session->FrameCount();
+        const auto first = m_Session->selFirst, last = m_Session->selLast;
+        const auto groupSamples = [&]() -> std::size_t
+        {
+          for (const auto& group : m_Session->cap.GetGroups())
+            if (group.desc.id == options.group)
+              return group.samples.size();
+          return 0;
+        };
+        const auto initialSamples = groupSamples();
         m_Session->StopCapture();
         // a frame or two may already be on the way; after that the application should send nothing
         receive(250);
@@ -213,9 +236,22 @@ namespace ppv
         receive(uiWaitMs);
         plUiLog::Info("Plasma Profiler: stopped, {} frames kept in {} bytes; {} bytes arrived in the {} ms after the stop settled.", static_cast<std::uint64_t>(m_Session->FrameCount()),
           static_cast<std::uint64_t>(m_Session->KeptBytes()), static_cast<std::uint64_t>(m_Session->ReceivedBytes() - settled), uiWaitMs);
+        if (options.resumeCapture)
+        {
+          if (!before || before != m_Session->FrameCount() || settled != m_Session->ReceivedBytes() || initialSamples != groupSamples())
+            return 1;
+          m_Session->StartCapture();
+          receive(uiWaitMs);
+          plUiLog::Info("Resumed: {} frames, {} groups.", m_Session->FrameCount(), m_Session->cap.GetGroups().size());
+          plUiLog::Info("Live group samples before and after resume: {} -> {}.", initialSamples, groupSamples());
+          if (m_Session->FrameCount() <= before || (!options.group.empty() && (!initialSamples || groupSamples() <= initialSamples)))
+            return 1;
+          if (!options.group.empty() && options.selFirst >= 0 &&
+              (m_Page != Page::Producer || m_Session->selFirst != first || m_Session->selLast != last || m_Session->follow))
+            return 1;
+        }
       }
     }
-
     plUiBackendDX12& backend = m_App.GetBackend();
     m_SwapChain = backend.CreateSwapChain(nullptr, m_Size, false);
     if (m_SwapChain == plUiInvalidSwapChainId)
@@ -296,6 +332,31 @@ namespace ppv
       return 1;
     }
     plUiLog::Success("Plasma Profiler: wrote a {}x{} snapshot to '{}'.", img.m_uiWidth, img.m_uiHeight, szPath);
+    if (m_Session && m_Page == Page::Producer && m_Session->FrameCount())
+    {
+      RememberGroupSelection();
+      const auto& group = m_Session->cap.GetGroups()[m_Group];
+      const auto& hint = *m_Session->cap.groupSelection;
+      plUiLog::Info("Group {} v{} metric {} row {} frames {}-{} samples {} skipped {}.", group.desc.id,
+        group.desc.revision, m_Metric, m_Row, hint.first, hint.last, group.samples.size(), m_Session->cap.SkippedGroups());
+      plUiLog::Info("Presentation {} at frame {}.", static_cast<unsigned>(group.desc.Presentation(m_Metric)), hint.last);
+      plUiLog::Info("Nonzero filter {}.", hint.nonzero ? "on" : "off");
+      plUiLog::Info("Plane {} byte column {} minimum {}.", static_cast<unsigned>(hint.options.plane),
+        static_cast<unsigned>(hint.options.byteColumn), hint.options.minimum);
+      if (hint.filter.column != 255)
+      {
+        plUiLog::Info("Count facet {} value {}.", static_cast<unsigned>(hint.filter.column), hint.filter.value);
+      }
+    }
+    if (!options.saveSnapshotCapture.empty())
+    {
+      if (!m_Session || !m_Session->FrameCount())
+        return 1;
+      RememberGroupSelection();
+      const auto path = PathFromUtf8(options.saveSnapshotCapture);
+      if (std::filesystem::exists(path) || !m_Session->cap.Save(path, nullptr, pprf::FileFormat::V3Zstd))
+        return 1;
+    }
 
     // a capture that was asked for and did not open fails the run, so scripts notice
     if (!options.dropPath.empty() && (!m_Session || m_Session->path != PathFromUtf8(options.dropPath) || m_MessageBox.m_bOpen))
@@ -429,6 +490,36 @@ namespace ppv
   {
     m_Native.reset();
     m_Session = std::move(session);
+    m_Group = m_Metric = m_Row = 0;
+    m_Nonzero.fill(false);
+    m_ValueFilters.fill({});
+    m_ViewOptions.fill({});
+    m_RailScroll = m_GroupScroll = 0;
+    for (auto& filter : m_GroupFilters)
+    {
+      filter.m_sText.clear();
+    }
+    if (m_Page == Page::Producer)
+    {
+      m_Page = Page::Timeline;
+    }
+
+    if (m_Session && m_Session->cap.groupSelection)
+    {
+      const auto& hint = *m_Session->cap.groupSelection;
+      const auto& groups = m_Session->cap.GetGroups();
+      for (std::size_t i = 0; i < groups.size(); ++i)
+      {
+        if (groups[i].slot == hint.slot)
+        {
+          OpenGroup(i);
+          m_Metric = hint.metric;
+          m_Row = hint.row;
+          break;
+        }
+      }
+    }
+
     m_SelInstance = Instance();
     m_uiRibbonFirst = 0;
     m_uiRibbonCount = 0;
@@ -512,6 +603,7 @@ namespace ppv
 
     std::string error;
     const auto format = compressed ? pprf::FileFormat::V3Zstd : pprf::FileFormat::V2;
+    RememberGroupSelection();
     if (m_Session->cap.Save(PathFromUtf8(path.c_str()), &error, format))
     {
       m_Session->unsaved = false;
@@ -748,6 +840,10 @@ namespace ppv
 
     switch (m_Page)
     {
+      case Page::Producer:
+        DrawGroupPage(rect);
+        RememberGroupSelection();
+        break;
       case Page::Timeline: DrawTimelinePage(rect); break;
       case Page::Scopes: DrawScopesPage(rect); break;
       case Page::Gpu: DrawGpuPage(rect); break;
@@ -953,7 +1049,9 @@ namespace ppv
         counts[static_cast<int>(Page::Compare)] = "on";
     }
 
-    float y = rect.y + 10.0f;
+    const auto& groups = s.cap.GetGroups();
+    const float content = 362.0f + (groups.empty() ? 0.0f : 28.0f + 32.0f * static_cast<float>(groups.size()));
+    float y = m_Ui.BeginScrollArea(m_Ui.GetId("PageRail"), rect, content, m_RailScroll, false) + 10.0f;
     for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(Page::Count); ++i)
     {
       // a gap before the pages that are not about frame time
@@ -987,6 +1085,26 @@ namespace ppv
         m_Ui.KeyHint(item.x + item.width - 26.0f, item.y + 15.0f, key);
       y += 32.0f;
     }
+    if (!groups.empty())
+    {
+      m_Ui.HLine(rect.x + 14, y + 4, rect.width - 28, T.m_Line);
+      Text(plUiRect(rect.x + 21, y + 7, rect.width - 34, 19), "PRODUCER", 10.5f, T.m_TextFaint);
+      y += 28;
+      for (std::size_t i = 0; i < groups.size(); ++i, y += 32)
+      {
+        const plUiRect item(rect.x + 8, y, rect.width - 18, 30);
+        const bool selected = m_Page == Page::Producer && m_Group == i;
+        bool hovered = false;
+        if (m_Ui.ButtonBehavior(m_Ui.GetId(0x4A000000ull + i), item, &hovered))
+          OpenGroup(i);
+        if (selected || hovered)
+          b.AddRect(item, selected ? T.m_Raised : T.m_RowHover, plUiTheme::Slant(6.0f));
+        if (selected)
+          b.AddRect(plUiRect(item.x, y + 7, 3, 16), T.m_Accent, 1.5f);
+        Text(plUiRect(item.x + 14, y, item.width - 18, 30), groups[i].desc.title, 13, selected ? T.m_Accent : T.m_TextDim);
+      }
+    }
+    m_Ui.EndScrollArea(rect, content, m_RailScroll);
   }
 
   void ViewerApp::DrawStatusBar(const plUiRect& rect)

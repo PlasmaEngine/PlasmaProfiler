@@ -23,6 +23,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -421,12 +422,111 @@ static void RenderGame(int frame)
   ReportGpuFrame(frame);
 }
 
+/* The public API only knows a row dictionary and typed measurements. */
+static const plp_group_desc work = {
+  "org.example.work", 1, "Work queues", "Lane", 3, 2,
+  {"Alpha", "Beta", "Gamma"},
+  {{"Completed", PLP_DELTA_U32, PLP_COUNT, PLP_CHART | PLP_TABLE},
+   {"Latency", PLP_GAUGE_F32, PLP_MS, PLP_CHART | PLP_TABLE}}
+};
+
+/* Optional adapter shape only. Closed categories and synthetic counters,
+   no sockets, packet contents, player or connection identifiers. */
+static const plp_group_desc traffic = {
+  "org.example.traffic", 1, "Traffic", "Category", 2, 4,
+  {"State", "Control"},
+  {{"Sent", PLP_DELTA_U32, PLP_BYTES, PLP_CHART | PLP_TABLE},
+   {"Received", PLP_DELTA_U32, PLP_BYTES, PLP_CHART | PLP_TABLE},
+   {"Sent messages", PLP_DELTA_U32, PLP_COUNT, PLP_CHART | PLP_TABLE},
+   {"Received messages", PLP_DELTA_U32, PLP_COUNT, PLP_CHART | PLP_TABLE}}
+};
+
+static void EmitWork(plp_group group, unsigned frame)
+{
+  plp_value matrix[6];
+  unsigned row;
+  for (row = 0; row < 3; ++row)
+  {
+    const unsigned phase = (frame + 32 * row) % 96;
+    const unsigned load = 12 + row * 7 + (phase < 48 ? phase : 96 - phase);
+    matrix[2 * row].delta = load + (phase == 20 ? 32 : 0);
+    matrix[2 * row + 1].gauge = (float)load * 0.125f;
+  }
+  plp_group_sample(group, matrix, 6);
+}
+
+static void EmitTraffic(plp_group group, unsigned frame)
+{
+  plp_value matrix[8];
+  unsigned row;
+  for (row = 0; row < 2; ++row)
+  {
+    plp_value* cells = matrix + row * 4;
+    cells[2].delta = 1 + frame % (5 + row);
+    cells[3].delta = 2 + frame % (8 + row);
+    cells[0].delta = cells[2].delta * 128;
+    cells[1].delta = cells[3].delta * 64;
+  }
+  plp_group_sample(group, matrix, 8);
+}
+
+/* --views uses only deterministic aggregates and anonymous fixed subjects.
+   Names and domain conventions live here, never in the viewer or decoder. */
+#define BAND(name) {name, PLP_GAUGE_F32, PLP_COUNT, PLP_CHART | PLP_TABLE | PLP_LANES}
+#define CONTRIBUTION(name) {name, PLP_DELTA_U32, PLP_BYTES, PLP_CHART | PLP_TABLE | PLP_STACKED}
+static const plp_group_desc scenes[] = {
+  {"org.example.instances", 1, "Instances", "Instance", 4, 3,
+    {"Pulse A", "Pulse B", "Pad A", "Lead A"}, {BAND("Real"), BAND("Virtual"), BAND("Stopping")}},
+  {"org.example.stages", 1, "Stage budgets", "Stage", 4, 4,
+    {"Read", "Deserialize", "Upload", "Activate"},
+    {{"Elapsed", PLP_GAUGE_F32, PLP_MS, PLP_CHART | PLP_TABLE | PLP_REFERENCE},
+     {"Budget", PLP_GAUGE_F32, PLP_MS, PLP_CHART | PLP_TABLE},
+     {"Over", PLP_DELTA_U32, PLP_COUNT, PLP_CHART | PLP_TABLE},
+     {"Queued", PLP_GAUGE_F32, PLP_COUNT, PLP_CHART | PLP_TABLE | PLP_HEATMAP}}},
+  {"org.example.categories", 1, "Traffic mix", "Category", 4, 2,
+    {"Replication", "Transform", "RPC", "Protocol"}, {CONTRIBUTION("Sent"), CONTRIBUTION("Received")}},
+  {"org.example.decisions", 1, "Decisions", "Subject", 3, 4,
+    {"Scout", "Guard", "Support"}, {BAND("Patrol"), BAND("Investigate"), BAND("Pursue"), BAND("Retreat")}}
+};
+
+static int EmitScenes(const plp_group* groups, unsigned frame)
+{
+  plp_value instances[12] = {0}, stages[16], categories[8], decisions[12] = {0};
+  unsigned row;
+  for (row = 0; row < 4; ++row)
+  {
+    const unsigned phase = (frame + 17 * row) % 96;
+    const float budget = 1.0f + row * 0.5f;
+    const float elapsed = budget * (0.4f + (phase % 40) * 0.025f);
+    if (phase < 88)
+      instances[3 * row + (phase < 42 ? 0 : phase < 74 ? 1 : 2)].gauge = 1;
+    stages[4 * row].gauge = elapsed;
+    stages[4 * row + 1].gauge = budget;
+    stages[4 * row + 2].delta = elapsed > budget;
+    stages[4 * row + 3].gauge = (float)(phase % 13);
+    categories[2 * row].delta = (4 - row) * (24 + phase);
+    categories[2 * row + 1].delta = (row + 1) * (16 + phase % 48);
+    if (row < 3)
+      decisions[4 * row + phase / 24].gauge = 1;
+  }
+  return plp_group_sample(groups[0], instances, 12) && plp_group_sample(groups[1], stages, 16) &&
+         plp_group_sample(groups[2], categories, 8) && plp_group_sample(groups[3], decisions, 12);
+}
+
 int main(int argc, char** argv)
 {
   plp_config config;
   plp_stats stats;
   Thread workers[WORKERS];
   const double seconds = argc > 1 ? atof(argv[1]) : 5.0;
+  const int with_traffic = argc > 2 && strcmp(argv[2], "--traffic") == 0;
+  const int with_views = argc > 2 && strcmp(argv[2], "--views") == 0;
+  const int with_grid = argc > 2 && strcmp(argv[2], "--grid") == 0;
+  plp_group grid = 0;
+  uint64_t submission_us = 0;
+  uint64_t longest_us = 0;
+  plp_group work_group = 0, traffic_group = 0, fixture[4];
+  int failed = 0;
   const uint64_t start = NowUs();
   const uint64_t end = start + (uint64_t)(seconds * 1000000.0);
   uint64_t next_frame = start;
@@ -437,6 +537,8 @@ int main(int argc, char** argv)
   config.app_name = "SdkSample";
   config.capture_path = "SdkSample.plprof";
   config.frame_budget_ms = BUDGET_MS;
+  if (argc > 3)
+    config.listen_port = (uint16_t)atoi(argv[3]);
 
   if (plp_init(&config) != 0)
   {
@@ -449,6 +551,19 @@ int main(int argc, char** argv)
   printf("Profiling for %.1f s; connect a viewer to port %u\n", seconds, (unsigned)stats.listen_port);
   fflush(stdout); /* scripts that start the sample read the port from its output, which may be a pipe or a file */
   PLP_MARKER(PLP_MARKER_SCENE, "Sample started");
+  if (with_grid)
+  {
+    const plp_group_desc desc = {"org.example.field", 1, "Intensity", "Surface", 1, 1, {"A"},
+      {{"Peak", PLP_GAUGE_F32, PLP_RATIO, PLP_CHART | PLP_TABLE | PLP_GRID}}};
+    grid = plp_register_group(&desc);
+  }
+  else if (with_views)
+  {
+    for (i = 0; i < 4; ++i)
+      fixture[i] = plp_register_group(&scenes[i]);
+  }
+  else
+    work_group = plp_register_group(&work);
 
   /* the simulated GPU clock is the SDK clock in microseconds */
   {
@@ -488,6 +603,40 @@ int main(int argc, char** argv)
     UpdateGame(frame);
     RenderGame(frame);
     PLP_COUNTER("Frame", frame);
+    const uint64_t before_submission = NowUs();
+    if (with_grid)
+    {
+      float cells[512];
+      unsigned cell;
+      for (cell = 0; cell < 512; ++cell)
+      {
+        const int dx = (int)(cell % 32) - (int)(frame % 32);
+        const int dy = (int)(cell / 32) - 8;
+        cells[cell] = 1.0f / (1.0f + (float)(dx * dx + dy * dy) / 16.0f);
+      }
+      failed |= !plp_group_grid(grid, 32, 16, cells, 512);
+    }
+    else if (with_views)
+    {
+      failed |= !EmitScenes(fixture, (unsigned)frame);
+    }
+    else
+    {
+      EmitWork(work_group, (unsigned)frame);
+    }
+    if (with_traffic && frame == 60)
+      traffic_group = plp_register_group(&traffic); /* late registration */
+    if (traffic_group)
+    {
+      EmitTraffic(traffic_group, (unsigned)frame);
+    }
+
+    const uint64_t duration = NowUs() - before_submission;
+    submission_us += duration;
+    if (duration > longest_us)
+    {
+      longest_us = duration;
+    }
 
     if (frame == 180)
       PLP_MARKER(PLP_MARKER_USER, "Checkpoint reached");
@@ -520,5 +669,10 @@ int main(int argc, char** argv)
   for (i = 0; i < g_level_chunk_count; ++i)
     TrackedFree(g_level_chunks[i]);
   printf("Wrote SdkSample.plprof (%d frames)\n", frame);
-  return 0;
+  if (frame > 0)
+  {
+    printf("Fixture generation and submission: %.3f us/frame, %llu us max\n",
+      (double)submission_us / frame, (unsigned long long)longest_us);
+  }
+  return failed;
 }

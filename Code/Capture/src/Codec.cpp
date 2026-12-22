@@ -645,6 +645,13 @@ namespace pprf
           return true;
         }
 
+        case PacketType::Group:
+          // Only the outer framing is mandatory. An unsupported optional
+          // schema or invalid body must never fail the following frame.
+          if (!header.flags)
+            sink.OnGroup(payload);
+          return true;
+
         case PacketType::Goodbye:
           sink.OnGoodbye();
           return true;
@@ -1145,8 +1152,32 @@ namespace pprf
         return result;
       }
 
-      result.consumed += HeaderSize + header.payloadSize;
+      result.consumed += static_cast<std::size_t>(HeaderSize) + header.payloadSize;
     }
+  }
+
+  DecodeResult DecodeChunk(std::span<const std::uint8_t> bytes, Sink& sink, std::size_t& discardRemaining)
+  {
+    const auto skip = std::min(discardRemaining, bytes.size());
+    discardRemaining -= skip;
+    auto result = Decode(bytes.subspan(skip), sink);
+    result.consumed += skip;
+    const auto tail = bytes.subspan(result.consumed);
+    PacketHeader header;
+    if (!result.Ok() || !ReadHeader(tail, header))
+      return result;
+    const auto type = static_cast<PacketType>(header.type);
+    if ((type == PacketType::Group && header.payloadSize > 2061) ||
+        (type > PacketType::Group && (type < PacketType::Subscribe || type > PacketType::LeakCycle) && header.payloadSize > 1024))
+    {
+      discardRemaining = header.payloadSize - (tail.size() - HeaderSize);
+      result.consumed = bytes.size();
+      if (type == PacketType::Group)
+        sink.OnGroup({});
+      else
+        sink.OnUnknownPacket(header, {});
+    }
+    return result;
   }
 
   const char* ToString(PacketType type)
@@ -1154,6 +1185,7 @@ namespace pprf
     switch (type)
     {
       case PacketType::Hello: return "Hello";
+      case PacketType::Group: return "Group";
       case PacketType::Goodbye: return "Goodbye";
       case PacketType::Strings: return "Strings";
       case PacketType::Threads: return "Threads";

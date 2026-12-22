@@ -90,6 +90,8 @@ namespace pprf
         writer.Write(p);
     }
 
+    EncodeGroups(writer);
+
     for (const Marker& m : m_markers)
       writer.Write(m);
 
@@ -113,7 +115,7 @@ namespace pprf
   {
     if (m_pending.empty())
     {
-      DecodeResult result = Decode(bytes, *this);
+      DecodeResult result = DecodeChunk(bytes, *this, m_discardRemaining);
       if (result.Ok())
         m_pending.assign(bytes.begin() + result.consumed, bytes.end());
       return result;
@@ -121,7 +123,7 @@ namespace pprf
 
     m_pending.insert(m_pending.end(), bytes.begin(), bytes.end());
 
-    DecodeResult result = Decode(m_pending, *this);
+    DecodeResult result = DecodeChunk(m_pending, *this, m_discardRemaining);
     if (result.Ok())
       m_pending.erase(m_pending.begin(), m_pending.begin() + result.consumed);
     return result;

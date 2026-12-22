@@ -19,6 +19,12 @@ namespace
       const char* a = argv[i];
       if (bHasValue && strcmp(a, "--snapshot") == 0)
         o.snapshotPath = argv[++i];
+      else if (bHasValue && strcmp(a, "--group") == 0)
+        o.group = argv[++i];
+      else if (bHasValue && strcmp(a, "--save-snapshot-capture") == 0)
+        o.saveSnapshotCapture = argv[++i];
+      else if (strcmp(a, "--resume-capture") == 0)
+        o.resumeCapture = true;
       else if (bHasValue && strcmp(a, "--drop") == 0)
         o.dropPath = argv[++i];
       else if (bHasValue && strcmp(a, "--size") == 0)
