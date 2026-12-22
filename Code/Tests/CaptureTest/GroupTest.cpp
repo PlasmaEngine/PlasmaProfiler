@@ -297,6 +297,39 @@ TEST(GroupDictionaryCapacity)
   }
 }
 
+TEST(ParentColumnReplay)
+{
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.capture_path = "tree.plprof";
+  CHECK_EQ(plp_init(&config), 0);
+  plp_group_desc desc = {"test.tree", 1, "Tree", "Node", 3, 2, {"A", "B", "C"},
+    {{"Load", PLP_GAUGE_F32, PLP_RATIO, PLP_CHART | PLP_TABLE},
+      {"Parent", PLP_GAUGE_F32, PLP_COUNT, PLP_CHART | PLP_TABLE | PLP_PARENT}}};
+  const auto handle = plp_register_group(&desc);
+  CHECK(handle);
+  plp_value values[6]{};
+  values[3].gauge = 2;
+  CHECK(!plp_group_sample(handle, values, 6));
+  values[3].gauge = 0.5f;
+  CHECK(!plp_group_sample(handle, values, 6));
+  values[3].gauge = 1;
+  values[5].gauge = 2;
+  CHECK(plp_group_sample(handle, values, 6));
+  plp_shutdown();
+
+  auto capture = Capture::Load(config.capture_path);
+  if (!capture || capture->GetGroups().size() != 1 || capture->GetGroups()[0].samples.size() != 1)
+  {
+    CHECK(false);
+    return;
+  }
+  const auto& tree = capture->GetGroups()[0];
+  CHECK_EQ(tree.desc.Presentation(1), ParentColumn);
+  CHECK_EQ(tree.Value(tree.samples.front(), 2, 1), 2);
+}
+
 TEST(ScalarFieldReplay)
 {
   plp_config config;

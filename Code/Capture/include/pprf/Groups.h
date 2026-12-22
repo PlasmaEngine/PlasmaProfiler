@@ -15,6 +15,7 @@ namespace pprf
   enum MetricView : std::uint8_t { Chart = 1, Table = 2, Reference = 4, Lanes = 8, Stacked = 16, Heatmap = 32, Grid = 64 };
 
   constexpr std::uint8_t LogPower = 128;
+  constexpr std::uint8_t ParentColumn = 132;
 
   struct Metric
   {

@@ -135,6 +135,10 @@ enum { PLP_CHART = 1, PLP_TABLE = 2, PLP_REFERENCE = 4, PLP_LANES = 8, PLP_STACK
 /* Optional scalar grid transfer function. Keep raw power, display three
    decades below the maximum. This modifier has no meaning on its own. */
 enum { PLP_LOG_POWER = 128 };
+/* Exact presentation code, not a flag to combine with other hints. The
+   final count gauge stores zero for roots or an earlier row's 1-based index.
+   Emit rows in preorder. Readers without this hint still show the table. */
+enum { PLP_PARENT = 132 };
 typedef struct {
   const char* name;
   plp_metric_kind kind;

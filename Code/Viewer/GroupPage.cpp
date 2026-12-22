@@ -320,7 +320,26 @@ namespace ppv
       {
         b.AddRect(plUiRect(x + 10, top + 10, 8, 8), GroupKeyColor(i), 2);
       }
-      Text(plUiRect(x + (stacked ? 24 : 10), top, width * (paired ? 0.18f : 0.32f), 28), d.rows[i], 13,
+      float indent = 0;
+      const auto parentColumn = d.metrics.size() - 1;
+      if (present && d.Presentation(parentColumn) == pprf::ParentColumn)
+      {
+        // Parent indices strictly decrease. Preserve the source row for selection.
+        auto node = i;
+        while (node > 0)
+        {
+          const auto parent = static_cast<std::size_t>(group.Value(*cursor, node, parentColumn));
+          if (!parent || parent > node)
+          {
+            break;
+          }
+          node = parent - 1;
+          indent += 6;
+        }
+      }
+      const float labelWidth = width * (paired ? 0.18f : 0.32f);
+      indent = std::min(indent, labelWidth * 0.55f);
+      Text(plUiRect(x + (stacked ? 24 : 10) + indent, top, labelWidth - indent, 28), d.rows[i], 13,
         i == m_Row ? t.m_Accent : t.m_Text);
       if (paired)
       {

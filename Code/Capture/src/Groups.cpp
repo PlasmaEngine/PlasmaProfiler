@@ -131,6 +131,10 @@ namespace pprf
     {
       return 0;
     }
+    if (m.views == (Chart | Table | ParentColumn) && m.unit == MetricUnit::Count && index + 1 == metrics.size())
+    {
+      return ParentColumn;
+    }
     if (m.views == (Chart | Table | Lanes) && m.unit == MetricUnit::Count)
     {
       return Lanes;
@@ -340,6 +344,11 @@ namespace pprf
       {
         const float v = std::bit_cast<float>(value);
         if (!(v >= 0 && v <= 1e12f))
+        {
+          return false;
+        }
+        if ((i + 1) % d.metrics.size() == 0 && d.Presentation(d.metrics.size() - 1) == ParentColumn &&
+            (v > static_cast<float>(i / d.metrics.size()) || v != static_cast<float>(static_cast<unsigned>(v))))
         {
           return false;
         }

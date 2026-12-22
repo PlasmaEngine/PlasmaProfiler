@@ -566,6 +566,7 @@ typedef struct
   uint32_t rows, metrics;
   plp_metric_kind kinds[PLP_MAX_METRICS];
   uint32_t lanes;
+  uint32_t has_parent;
   int grid;
   struct
   {
@@ -647,6 +648,13 @@ plp_group plp_register_group(const plp_group_desc* d)
         return 0;
       switch (m->views & ~(PLP_CHART | PLP_TABLE))
       {
+        case PLP_PARENT:
+          if (i + 1 != d->metric_count || m->kind != PLP_GAUGE_F32 || m->unit != PLP_COUNT)
+          {
+            return 0;
+          }
+          temp.has_parent = 1;
+          break;
         case PLP_REFERENCE:
           if (i + 1 >= d->metric_count || m->kind != PLP_GAUGE_F32 ||
               d->metrics[i + 1].kind != PLP_GAUGE_F32 || d->metrics[i + 1].unit != m->unit)
@@ -759,6 +767,11 @@ static int plp_submit_matrix(plp_group handle, const plp_value* values, uint32_t
         if (v != 1.0f || active_row == j / group->metrics)
           goto done;
         active_row = j / group->metrics;
+      }
+      if (group->has_parent && (j + 1) % group->metrics == 0 &&
+          (v > (float)(j / group->metrics) || v != (float)(uint32_t)v))
+      {
+        goto done;
       }
       plp_f32(&b, v);
     }
