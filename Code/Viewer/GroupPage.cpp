@@ -118,6 +118,25 @@ namespace ppv
         if (field == group.fields.end() || field->frame != frame)
         {
           Text(plot, "No retained field at this frame", 13, t.m_TextDim);
+          // Sparse data is never silently carried forward. Move the shared
+          // cursor only when the user explicitly chooses an observation.
+          float right = plot.x + plot.width;
+          if (field != group.fields.begin() && ToolButtonRight(right, plot.y, "Previous field"))
+          {
+            const auto slot = s.SlotOfFrame((field - 1)->frame);
+            if (slot < s.FrameCount())
+            {
+              SelectFrames(slot, slot);
+            }
+          }
+          if (field != group.fields.end() && ToolButtonRight(right, plot.y, "Next field"))
+          {
+            const auto slot = s.SlotOfFrame(field->frame);
+            if (slot < s.FrameCount())
+            {
+              SelectFrames(slot, slot);
+            }
+          }
         }
         else
         {

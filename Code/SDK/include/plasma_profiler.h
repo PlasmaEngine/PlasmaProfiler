@@ -120,6 +120,7 @@ void plp_counter(const char* name, double value);
    No per-frame strings. Use public static labels, never identifiers or payloads.
    Namespaced id (e.g. "example.work"), title, dimension, rows and metric names
    are 1..40 printable ASCII bytes. Order and names are stable within a revision. */
+#define PLP_FRAME_METRICS_VERSION 1
 enum { PLP_MAX_GROUPS = 8, PLP_MAX_ROWS = 16, PLP_MAX_METRICS = 4 };
 typedef enum { PLP_DELTA_U32 = 1, PLP_GAUGE_F32 = 2 } plp_metric_kind;
 typedef enum { PLP_COUNT = 1, PLP_BYTES = 2, PLP_MS = 3, PLP_RATIO = 4 } plp_unit;
