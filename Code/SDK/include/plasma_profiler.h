@@ -148,6 +148,9 @@ enum { PLP_XY = 136, PLP_LINKS = 144 };
 /* A count gauge named by the destination group ID. Zero means no match.
    Other values select a one-based row at the exact same retained frame. */
 #define PLP_ROW_LINK 148
+/* Adjacent start and duration gauges in producer-local milliseconds.
+   Zero duration means no interval. The origin need not be the SDK clock. */
+#define PLP_INTERVAL 152
 typedef struct {
   const char* name;
   plp_metric_kind kind;

@@ -19,6 +19,7 @@ namespace ppv
       m_Row = saved ? saved->row : 0;
       m_Nonzero[groups[index].slot] = saved && saved->nonzero;
       m_ValueFilters[groups[index].slot] = saved ? saved->filter : pprf::ValueFilter{};
+      m_ViewOptions[groups[index].slot] = saved ? saved->options : pprf::ViewOptions{};
       m_Metric = saved ? saved->metric : 0;
       const auto& metrics = groups[index].desc.metrics;
       if (m_Metric >= metrics.size() || !metrics[m_Metric].Supported())
@@ -42,6 +43,7 @@ namespace ppv
         static_cast<std::uint8_t>(m_Row), s.Frames()[s.selFirst].frame.frameIndex, s.Frames()[s.selLast].frame.frameIndex};
       s.cap.groupSelection->nonzero = m_Nonzero[s.cap.groupSelection->slot];
       s.cap.groupSelection->filter = m_ValueFilters[s.cap.groupSelection->slot];
+      s.cap.groupSelection->options = m_ViewOptions[s.cap.groupSelection->slot];
       s.cap.groupViews[s.cap.groupSelection->slot] = s.cap.groupSelection;
     }
   }
@@ -55,6 +57,7 @@ namespace ppv
     }
     const auto& group = s.cap.GetGroups()[m_Group];
     const auto& d = group.desc;
+    auto& view = m_ViewOptions[group.slot];
     auto& b = m_Ui.GetBuilder();
     const auto& t = m_Theme;
     const float x = rect.x + 14, width = rect.width - 28;
@@ -125,6 +128,12 @@ namespace ppv
         }
         else if (presentation == pprf::PointsXY)
         {
+          const std::size_t horizontal = view.plane == 2 ? 2 : 1;
+          const std::size_t vertical = view.plane ? 3 : 2;
+          const auto drawable = [&](const auto& sample, std::size_t row)
+          {
+            return group.Value(sample, row, 0) && group.Value(sample, row, vertical) <= 1;
+          };
           const float w = std::max(1.0f, plot.width - 32);
           const float h = std::max(1.0f, plot.height - 32);
           b.AddRect(plot, t.m_Surface);
@@ -132,8 +141,8 @@ namespace ppv
           b.AddRect(plUiRect(plot.x, plot.y + 16 + h / 2, plot.width, 1), t.m_Line);
           const auto location = [&](const auto& sample, std::size_t row, float radius)
           {
-            const float px = static_cast<float>(group.Value(sample, row, 1));
-            const float py = static_cast<float>(group.Value(sample, row, 2));
+            const float px = static_cast<float>(group.Value(sample, row, horizontal));
+            const float py = static_cast<float>(group.Value(sample, row, vertical));
             return plUiRect(plot.x + 16 + px * w - radius, plot.y + 16 + (1 - py) * h - radius, radius * 2, radius * 2);
           };
           // Unconnected samples never imply motion through an unobserved interval.
@@ -149,7 +158,7 @@ namespace ppv
             ++age;
             for (std::size_t row = 0; row < d.rows.size(); ++row)
             {
-              if (!group.Value(*trail, row, 0))
+              if (!drawable(*trail, row))
               {
                 continue;
               }
@@ -171,7 +180,7 @@ namespace ppv
               if (hovered)
               {
                 HoverCard(d.rows[row], std::format("Frame {}", trail->frame),
-                  std::format("({:.4f}, {:.4f})", group.Value(*trail, row, 1), group.Value(*trail, row, 2)));
+                  std::format("({:.4f}, {:.4f})", group.Value(*trail, row, horizontal), group.Value(*trail, row, vertical)));
               }
             }
           }
@@ -179,7 +188,7 @@ namespace ppv
             t.m_TextDim);
           for (std::size_t i = 0; observed && i < d.rows.size(); ++i)
           {
-            if (!group.Value(*point, i, 0))
+            if (!drawable(*point, i))
             {
               continue;
             }
@@ -192,8 +201,8 @@ namespace ppv
             b.AddRect(hit, m_Row == i ? t.m_Accent : GroupKeyColor(i), 7);
             if (hovered)
             {
-              HoverCard(d.rows[i], std::format("{} {:.4f}", d.metrics[1].name, group.Value(*point, i, 1)),
-                std::format("{} {:.4f}", d.metrics[2].name, group.Value(*point, i, 2)));
+              HoverCard(d.rows[i], std::format("{} {:.4f}", d.metrics[horizontal].name, group.Value(*point, i, horizontal)),
+                std::format("{} {:.4f}", d.metrics[vertical].name, group.Value(*point, i, vertical)));
             }
           }
         }
@@ -241,6 +250,78 @@ namespace ppv
               }
             }
             Text(plUiRect(left, plot.y + 74, span, 22), targets.empty() ? "No outgoing links" : "To" + targets, 12, t.m_TextDim);
+          }
+        }
+      }
+      else if (presentation == pprf::Interval)
+      {
+        // Intervals share a producer clock within one snapshot. They cannot
+        // be converted to SDK frame indices without a clock mapping.
+        const auto frame = s.Frames()[s.selLast].frame.frameIndex;
+        const auto point = lower(frame);
+        b.AddRect(plot, t.m_Surface);
+        if (point == samples.end() || point->frame != frame)
+        {
+          Text(plot, "No observation at cursor", 13, t.m_TextDim);
+        }
+        else
+        {
+          const auto begin = [&](std::size_t row) { return group.Value(*point, row, m_Metric); };
+          const auto duration = [&](std::size_t row) { return group.Value(*point, row, m_Metric + 1); };
+          double firstTime = std::numeric_limits<double>::max();
+          double lastTime = 0;
+          for (std::size_t row = 0; row < d.rows.size(); ++row)
+          {
+            if (duration(row) > 0)
+            {
+              firstTime = std::min(firstTime, begin(row));
+              lastTime = std::max(lastTime, begin(row) + duration(row));
+            }
+          }
+
+          if (firstTime >= lastTime)
+          {
+            Text(plot, "No intervals at cursor", 13, t.m_TextDim);
+          }
+          else
+          {
+            const float left = x + std::min(width * 0.25f, 120.0f);
+            const float span = std::max(1.0f, x + width - left - 6);
+            const float step = (plot.height - 30) / static_cast<float>(d.rows.size());
+            const auto position = [&](double time)
+            {
+              return left + span * static_cast<float>((time - firstTime) / (lastTime - firstTime));
+            };
+            const auto label = duration(m_Row) > 0
+                                 ? std::format("{}   [{:.3f}, {:.3f}) ms", d.rows[m_Row], begin(m_Row), begin(m_Row) + duration(m_Row))
+                                 : std::string("Select a range");
+            Text(plUiRect(x + 6, y, width - 12, 24), std::format("Source time  /  {}", label), 12, t.m_Text);
+            for (std::size_t row = 0; row < d.rows.size(); ++row)
+            {
+              if (duration(row) <= 0)
+              {
+                continue;
+              }
+              const float top = y + 26 + step * static_cast<float>(row);
+              const float startX = position(begin(row));
+              const float endX = position(begin(row) + duration(row));
+              const plUiRect bar(startX, top, std::max(2.0f, endX - startX), std::max(2.0f, step - 2));
+              bool hovered = false;
+              if (m_Ui.ButtonBehavior(m_Ui.GetId(0x52000000ull + row), bar, &hovered))
+              {
+                m_Row = row;
+                SelectFrames(s.selLast, s.selLast);
+              }
+              b.AddRect(bar, row == m_Row ? t.m_Accent : GroupKeyColor(row), 2);
+              if (step >= 12)
+              {
+                Text(plUiRect(x + 6, top, left - x - 10, step), d.rows[row], 11, t.m_TextDim);
+              }
+              if (hovered)
+              {
+                HoverCard(d.rows[row], std::format("Start {:.3f} ms", begin(row)), std::format("Duration {:.3f} ms", duration(row)));
+              }
+            }
           }
         }
       }
@@ -436,11 +517,40 @@ namespace ppv
           m_Row = link - 1;
           m_Nonzero[target->slot] = false;
           m_ValueFilters[target->slot] = {};
+          m_ViewOptions[target->slot] = {};
           m_GroupFilters[target->slot].m_sText.clear();
           SelectFrames(s.selLast, s.selLast);
           return;
         }
         break;
+      }
+      if (presentation == pprf::PointsXY && d.HasThirdAxis())
+      {
+        constexpr const char* planes[] = {"XY", "XZ", "YZ"};
+        if (ToolButtonRight(right, y, planes[view.plane]))
+        {
+          view.plane = static_cast<std::uint8_t>((view.plane + 1) % 3);
+        }
+      }
+      if (showFilter && view.byteColumn < d.metrics.size())
+      {
+        if (ToolButtonRight(right, y, std::format("Clear {} >= {} B", view.byteColumn + 1, view.minimum)))
+        {
+          view.byteColumn = 255;
+          view.minimum = 0;
+          m_GroupScroll = 0;
+        }
+      }
+      else if (showFilter && m.unit == pprf::MetricUnit::Bytes)
+      {
+        const double bytes = present ? group.Value(*cursor, m_Row, m_Metric) : 0;
+        const bool valid = bytes > 0 && bytes <= 1e12 && bytes == std::floor(bytes);
+        if (ToolButtonRight(right, y, "At least", plUiButtonStyle::Secondary, !valid))
+        {
+          view.byteColumn = static_cast<std::uint8_t>(m_Metric);
+          view.minimum = static_cast<std::uint64_t>(bytes);
+          m_GroupScroll = 0;
+        }
       }
       if (showFilter && facet.column < d.metrics.size())
       {
@@ -473,7 +583,8 @@ namespace ppv
           {
             --it;
           }
-          if (group.Value(*it, m_Row, m_Metric) > 0)
+          const auto activity = presentation == pprf::Interval ? m_Metric + 1 : m_Metric;
+          if (group.Value(*it, m_Row, activity) > 0)
           {
             const auto slot = s.SlotOfFrame(it->frame);
             if (slot < s.FrameCount() && s.Frames()[slot].frame.frameIndex == it->frame)
@@ -543,6 +654,11 @@ namespace ppv
     const std::string_view query(filter.m_sText.c_str(), filter.m_sText.size());
     const auto visible = [&](std::size_t row)
     {
+      if (width > 680 && view.byteColumn < d.metrics.size() &&
+          (!present || group.Value(*cursor, row, view.byteColumn) < static_cast<double>(view.minimum)))
+      {
+        return false;
+      }
       if (width > 680 && facet.column < d.metrics.size() && (!present || group.Value(*cursor, row, facet.column) != facet.value))
       {
         return false;

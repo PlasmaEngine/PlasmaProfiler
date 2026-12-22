@@ -19,6 +19,7 @@ namespace pprf
   constexpr std::uint8_t PointsXY = 136;
   constexpr std::uint8_t Links = 144;
   constexpr std::uint8_t RowLink = 148;
+  constexpr std::uint8_t Interval = 152;
 
   struct Metric
   {
@@ -42,6 +43,7 @@ namespace pprf
     std::vector<Metric> metrics;
     // Only exact supported combinations opt in. Future hints keep the base UI.
     std::uint8_t Presentation(std::size_t index) const;
+    bool HasThirdAxis() const;
     bool operator==(const GroupDescriptor&) const = default;
   };
 
@@ -80,11 +82,19 @@ namespace pprf
     std::uint32_t value = 0;
   };
 
+  struct ViewOptions
+  {
+    std::uint8_t plane = 0;
+    std::uint8_t byteColumn = 255;
+    std::uint64_t minimum = 0;
+  };
+
   struct GroupSelection
   {
     std::uint8_t slot = 0, metric = 0, row = 0;
     std::uint64_t first = 0, last = 0; // inclusive SDK frame IDs
     bool nonzero = false;
     ValueFilter filter{};
+    ViewOptions options{};
   };
 }

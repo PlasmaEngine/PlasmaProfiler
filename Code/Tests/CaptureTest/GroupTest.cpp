@@ -353,8 +353,17 @@ TEST(RelationalReplay)
   reference.id = "test.reference";
   reference.metrics[0].views = PLP_CHART | PLP_TABLE | PLP_ROW_LINK;
   reference.metrics[0].name = points.id;
+  reference.metrics[1].unit = PLP_BYTES;
   const auto relation = plp_register_group(&reference);
   CHECK(relation);
+  auto spans = links;
+  spans.id = "test.spans";
+  spans.metrics[0].views = PLP_CHART | PLP_TABLE | PLP_INTERVAL;
+  spans.metrics[0].unit = PLP_MS;
+  CHECK(!plp_register_group(&spans));
+  spans.metrics[1].unit = PLP_MS;
+  const auto intervals = plp_register_group(&spans);
+  CHECK(intervals);
   plp_value cells[6]{};
   cells[0].gauge = 17;
   CHECK(!plp_group_sample(relation, cells, 4));
@@ -374,10 +383,11 @@ TEST(RelationalReplay)
   cells[1].gauge = 3;
   CHECK(plp_group_sample(graph, cells, 4));
   CHECK(plp_group_sample(relation, cells, 4));
+  CHECK(plp_group_sample(intervals, cells, 4));
   plp_shutdown();
 
   auto capture = Capture::Load(config.capture_path);
-  if (!capture || capture->GetGroups().size() != 3)
+  if (!capture || capture->GetGroups().size() != 4)
   {
     CHECK(false);
     return;
@@ -385,6 +395,7 @@ TEST(RelationalReplay)
   CHECK_EQ(capture->GetGroups()[0].desc.Presentation(0), PointsXY);
   CHECK_EQ(capture->GetGroups()[1].desc.Presentation(0), Links);
   CHECK_EQ(capture->GetGroups()[2].desc.Presentation(0), RowLink);
+  CHECK_EQ(capture->GetGroups()[3].desc.Presentation(0), Interval);
   for (const auto& group : capture->GetGroups())
   {
     CHECK_EQ(group.samples.size(), 1u);
@@ -396,12 +407,16 @@ TEST(RelationalReplay)
   const auto frame = capture->GetGroups()[1].samples.front().frame;
   capture->groupSelection = GroupSelection{1, 0, 1, frame, frame, true};
   capture->groupSelection->filter = {1, 3};
+  capture->groupViews[2] = GroupSelection{2, 1, 0, frame, frame};
+  capture->groupViews[2]->options = {0, 1, 5000000000ull};
   for (auto format : {FileFormat::V2, FileFormat::V3, FileFormat::V3Zstd})
   {
     CHECK(capture->Save("relations-copy.plprof", nullptr, format));
     const auto copy = Capture::Load("relations-copy.plprof");
     CHECK(copy && copy->groupSelection && copy->groupSelection->nonzero && copy->groupSelection->row == 1);
     CHECK(copy && copy->groupSelection && copy->groupSelection->filter.column == 1 && copy->groupSelection->filter.value == 3);
+    CHECK(copy && copy->GetGroups().size() == 4 && copy->GetGroups()[3].desc.Presentation(0) == Interval);
+    CHECK(copy && copy->groupViews[2] && copy->groupViews[2]->options.minimum == 5000000000ull);
   }
 }
 

@@ -16,7 +16,8 @@ namespace pprf
       Coverage = 4,
       Field = 5,
       NonzeroFilter = 6,
-      ExactFilter = 7
+      ExactFilter = 7,
+      LocalOptions = 8
     };
 
     struct Cursor
@@ -111,6 +112,12 @@ namespace pprf
     }
   } // namespace
 
+  bool GroupDescriptor::HasThirdAxis() const
+  {
+    return metrics.size() == 4 && Presentation(0) == PointsXY && metrics[3].Supported() &&
+           metrics[3].kind == MetricKind::Gauge && metrics[3].unit == MetricUnit::Ratio;
+  }
+
   std::uint8_t GroupDescriptor::Presentation(std::size_t index) const
   {
     const auto& m = metrics[index];
@@ -158,6 +165,14 @@ namespace pprf
     if (m.views == (Chart | Table | Lanes) && m.unit == MetricUnit::Count)
     {
       return Lanes;
+    }
+    if (m.views == (Chart | Table | Interval) && m.unit == MetricUnit::Ms && index + 1 < metrics.size())
+    {
+      const auto& duration = metrics[index + 1];
+      if (duration.Supported() && duration.kind == MetricKind::Gauge && duration.unit == MetricUnit::Ms)
+      {
+        return Interval;
+      }
     }
     if (m.views == (Chart | Table | Reference) && index + 1 < metrics.size())
     {
@@ -330,6 +345,21 @@ namespace pprf
         return false;
       }
       group.evicted = lost;
+      return true;
+    }
+    if (tag == LocalOptions)
+    {
+      const ViewOptions options{r.Byte(), r.Byte(), r.Index()};
+      const auto column = options.byteColumn;
+      if (!r.Done() || !groupSelection || groupSelection->slot != slot || options.plane > 2 ||
+          (options.plane && !d.HasThirdAxis()) || options.minimum > 1000000000000ull ||
+          (column != 255 && (column >= d.metrics.size() || !d.metrics[column].Supported() ||
+                             d.metrics[column].unit != MetricUnit::Bytes)))
+      {
+        return false;
+      }
+      groupSelection->options = options;
+      groupViews[slot] = groupSelection;
       return true;
     }
     if (tag == ExactFilter)
@@ -534,6 +564,17 @@ namespace pprf
         w.U8(view.slot);
         w.U8(view.filter.column);
         w.U32(view.filter.value);
+        w.EndPacket();
+      }
+      if (view.options.plane || view.options.byteColumn != 255)
+      {
+        w.BeginPacket(PacketType::Group);
+        w.U8(Grammar);
+        w.U8(LocalOptions);
+        w.U8(view.slot);
+        w.U8(view.options.plane);
+        w.U8(view.options.byteColumn);
+        w.U64(view.options.minimum);
         w.EndPacket();
       }
     };

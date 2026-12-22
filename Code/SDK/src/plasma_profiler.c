@@ -678,6 +678,13 @@ plp_group plp_register_group(const plp_group_desc* d)
           }
           temp.has_parent = 1;
           break;
+        case PLP_INTERVAL:
+          if (i + 1 >= d->metric_count || m->kind != PLP_GAUGE_F32 || m->unit != PLP_MS ||
+              d->metrics[i + 1].kind != PLP_GAUGE_F32 || d->metrics[i + 1].unit != PLP_MS)
+          {
+            return 0;
+          }
+          break;
         case PLP_REFERENCE:
           if (i + 1 >= d->metric_count || m->kind != PLP_GAUGE_F32 ||
               d->metrics[i + 1].kind != PLP_GAUGE_F32 || d->metrics[i + 1].unit != m->unit)
