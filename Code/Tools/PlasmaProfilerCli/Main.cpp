@@ -136,6 +136,12 @@ namespace
     std::cout << "Stacks:     " << capture->GetStackCount() << "\n";
     std::cout << "Symbols:    " << capture->GetSymbolCount() << "\n";
     std::cout << "Leak reports: " << capture->GetLeakReports().size() << "\n";
+    for (const auto& group : capture->GetGroups())
+      std::cout << "Group " << group.desc.id << " v" << group.desc.revision << ": " << group.desc.rows.size()
+                << " rows, " << group.desc.metrics.size() << " metrics, " << group.samples.size() << " samples, "
+                << group.evicted << " expired\n";
+    if (capture->SkippedGroups())
+      std::cout << "Skipped group packets: " << capture->SkippedGroups() << "\n";
     std::cout << "Packets:\n";
 
     const auto& counts = capture->GetPacketCounts();

@@ -1,6 +1,7 @@
 #include <pprf/Capture.h>
 #include <zstd.h>
 
+#include <algorithm>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -29,7 +30,7 @@ namespace pprf
         throw std::runtime_error(std::string("Zstd error: ") + ZSTD_getErrorName(result));
     }
 
-    Bytes ReadPackets(const Path& path)
+    Bytes ReadPackets(const Path& path, Capture* streaming = nullptr)
     {
       std::ifstream file(path, std::ios::binary | std::ios::ate);
       if (!file)
@@ -47,6 +48,26 @@ namespace pprf
       if (remaining < 0 || codec > 1)
         throw std::runtime_error("Invalid file length or unsupported PPRF codec.");
       const auto size = static_cast<std::size_t>(remaining);
+      // Raw v2 files have no envelope size ceiling. In the normal opener,
+      // feed bounded chunks so skipped extensions cost no file-sized buffer.
+      // Repack still needs the exact original byte sequence.
+      if (streaming && version == 2)
+      {
+        Bytes chunk(256 * 1024);
+        for (std::size_t offset = 0; offset < size;)
+        {
+          const auto count = std::min(chunk.size(), size - offset);
+          if (!file.read(reinterpret_cast<char*>(chunk.data()), count))
+            throw std::runtime_error("The capture could not be read completely.");
+          const auto result = streaming->Feed({chunk.data(), count});
+          if (!result.Ok())
+            throw std::runtime_error(result.error == DecodeError::WrongVersion ? "Unsupported packet version." : "Malformed packet.");
+          offset += count;
+        }
+        if (streaming->HasPartialPacket())
+          throw std::runtime_error("Incomplete packet at end of capture.");
+        return {};
+      }
       if (version == 3 && (decoded == 0 || decoded > MaxV3Bytes ||
           (codec == 0 ? size != decoded : size > ZSTD_compressBound(decoded))))
         throw std::runtime_error("Invalid v3 capture length (maximum decoded size is 512 MiB).");
@@ -139,7 +160,10 @@ namespace pprf
   std::optional<Capture> Capture::Load(const Path& path, std::string* error)
   {
     std::optional<Capture> capture;
-    if (!TryFile(error, [&] { Validate(ReadPackets(path), capture.emplace()); }))
+    if (!TryFile(error, [&] {
+          Capture& model = capture.emplace();
+          Validate(ReadPackets(path, &model), model);
+        }))
       return std::nullopt;
     return capture;
   }

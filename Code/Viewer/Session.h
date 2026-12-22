@@ -236,10 +236,12 @@ namespace ppv
 
     std::unique_ptr<LiveClient> m_client;
     std::vector<std::uint8_t> m_stream; ///< received bytes not decoded yet (a partial packet)
+    std::size_t m_discardRemaining = 0;
     std::uint64_t m_keptBytes = 0;
     std::uint64_t m_receivedBytes = 0;
     std::string m_liveError;
     bool m_sawHello = false;
+    bool m_resumeFollow = true;
   };
 
   /// Self time in microseconds of every scope of a packet (scopes are in call order with their depth).

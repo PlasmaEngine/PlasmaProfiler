@@ -66,6 +66,19 @@ namespace ppv
       }
 
       void OnHello(const pprf::Hello& p) override { m_cap.OnHello(p); }
+      void OnGroup(std::span<const std::uint8_t> bytes) override
+      {
+        // Keep definitions even while stopped. Ignore file-only selection hints.
+        if (!m_keep && (bytes.size() < 2 || bytes[1] != 1))
+        {
+          return;
+        }
+        if (bytes.size() >= 2 && (bytes[1] == 3 || bytes[1] == 4))
+        {
+          return;
+        }
+        m_cap.OnGroup(bytes);
+      }
       void OnGoodbye() override { m_cap.OnGoodbye(); }
       void OnStrings(std::span<const pprf::StringEntry> e) override { m_cap.OnStrings(e); }
       void OnThreads(std::span<const pprf::ThreadEntry> e) override { m_cap.OnThreads(e); }
@@ -150,6 +163,8 @@ namespace ppv
     std::error_code ec;
     s->m_keptBytes = std::filesystem::file_size(path, ec);
     s->SelectSlowest();
+    if (const auto& hint = s->cap.groupSelection)
+      s->Select(s->SlotOfFrame(hint->first), s->SlotOfFrame(hint->last));
     return s;
   }
 
@@ -174,16 +189,18 @@ namespace ppv
     {
       m_receivedBytes += m_stream.size() - buffered;
       StreamSink sink(cap, capturing);
-      const pprf::DecodeResult result = pprf::Decode(m_stream, sink);
+      const pprf::DecodeResult result = pprf::DecodeChunk(m_stream, sink, m_discardRemaining);
       if (capturing)
         m_keptBytes += result.consumed;
       m_stream.erase(m_stream.begin(), m_stream.begin() + static_cast<std::ptrdiff_t>(result.consumed));
 
-      if (!result.Ok())
+      if (!result.Ok() || m_stream.size() > 32u * 1024 * 1024)
       {
         m_liveError = result.error == pprf::DecodeError::WrongVersion ? "The application speaks a different PPRF version than this viewer." : "The stream from the application is damaged.";
         m_stream.clear();
         capturing = false;
+        m_client.reset();
+        return true;
       }
 
       if (result.consumed > 0)
@@ -220,7 +237,7 @@ namespace ppv
   LiveState Session::State() const
   {
     if (!m_client)
-      return LiveState::None;
+      return m_liveError.empty() ? LiveState::None : LiveState::Failed;
     switch (m_client->GetState())
     {
       case LiveClient::State::Connecting: return LiveState::Connecting;
@@ -244,6 +261,7 @@ namespace ppv
     pprf::Writer(buffer).WriteUnsubscribe();
     Send(buffer);
     capturing = false;
+    m_resumeFollow = follow;
     follow = false;
   }
 
@@ -257,7 +275,7 @@ namespace ppv
     pprf::Writer(buffer).Write(subscribe);
     Send(buffer);
     capturing = true;
-    follow = true;
+    follow = m_resumeFollow;
   }
 
   void Session::Bookmark(const std::string& text)

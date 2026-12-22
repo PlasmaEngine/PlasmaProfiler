@@ -31,12 +31,16 @@ namespace ppv
     Memory,
     Leaks,
     Compare,
-    Count
+    Count,
+    Producer
   };
 
   struct Options
   {
     bool sampleDemo = false; ///< synthetic offline CPU samples, no collection
+    std::string group;
+    std::string saveSnapshotCapture;
+    bool resumeCapture = false;
     std::string snapshotPath; ///< render one frame offscreen to this .bmp and exit
     std::string openPath;
     std::string dropPath;     ///< snapshot test of the Win32 drop handler
@@ -163,6 +167,11 @@ namespace ppv
     void DrawScopesPage(const plUiRect& rect);
     void DrawGpuPage(const plUiRect& rect);
     void DrawCountersPage(const plUiRect& rect);
+    void DrawGroupPage(const plUiRect& rect);
+    void DrawGroupBands(const plUiRect& rect, const pprf::Group& group, std::size_t start, std::size_t count, bool lanes);
+    static Color GroupKeyColor(std::size_t index);
+    void OpenGroup(std::size_t index);
+    void RememberGroupSelection();
     void DrawSamplesPage(const plUiRect& rect);
     void DrawMarkersPage(const plUiRect& rect);
     void DrawHitchesPage(const plUiRect& rect);
@@ -188,6 +197,9 @@ namespace ppv
     std::unique_ptr<Session> m_Session;
     std::unique_ptr<Session> m_Baseline; ///< the capture the Compare page measures against
     Page m_Page = Page::Timeline;
+    std::size_t m_Group = 0, m_Metric = 0, m_Row = 0;
+    float m_RailScroll = 0, m_GroupScroll = 0;
+    std::array<plUiTextEditState, 8> m_GroupFilters;
     float m_fInspectorWidth = 340.0f;
     std::vector<std::string> m_Recent;
     std::optional<std::filesystem::path> m_Drop;

@@ -1,0 +1,375 @@
+#include <Viewer/ViewerApp.h>
+#include <algorithm>
+#include <cmath>
+#include <format>
+#include <limits>
+
+namespace ppv
+{
+  void ViewerApp::OpenGroup(std::size_t index)
+  {
+    const auto& groups = m_Session->cap.GetGroups();
+    if (index >= groups.size())
+    {
+      return;
+    }
+    if (index != m_Group || m_Page != Page::Producer)
+    {
+      const auto& saved = m_Session->cap.groupViews[groups[index].slot];
+      m_Row = saved ? saved->row : 0;
+      m_Metric = saved ? saved->metric : 0;
+      const auto& metrics = groups[index].desc.metrics;
+      if (m_Metric >= metrics.size() || !metrics[m_Metric].Supported())
+      {
+        m_Metric = static_cast<std::size_t>(
+          std::find_if(metrics.begin(), metrics.end(), [](const auto& m) { return m.Supported(); }) - metrics.begin());
+      }
+      m_GroupScroll = 30.0f * static_cast<float>(m_Row);
+    }
+    m_Group = index;
+    m_Page = Page::Producer;
+  }
+
+  void ViewerApp::RememberGroupSelection()
+  {
+    Session& s = *m_Session;
+    s.cap.groupSelection.reset();
+    if (m_Page == Page::Producer && m_Group < s.cap.GetGroups().size() && s.FrameCount())
+    {
+      s.cap.groupSelection = pprf::GroupSelection{s.cap.GetGroups()[m_Group].slot, static_cast<std::uint8_t>(m_Metric),
+        static_cast<std::uint8_t>(m_Row), s.Frames()[s.selFirst].frame.frameIndex, s.Frames()[s.selLast].frame.frameIndex};
+      s.cap.groupViews[s.cap.groupSelection->slot] = s.cap.groupSelection;
+    }
+  }
+
+  void ViewerApp::DrawGroupPage(const plUiRect& rect)
+  {
+    Session& s = *m_Session;
+    if (m_Group >= s.cap.GetGroups().size())
+    {
+      return;
+    }
+    const auto& group = s.cap.GetGroups()[m_Group];
+    const auto& d = group.desc;
+    auto& b = m_Ui.GetBuilder();
+    const auto& t = m_Theme;
+    const float x = rect.x + 14, width = rect.width - 28;
+    float y = rect.y + 10;
+    Text(plUiRect(x, y, width * 0.5f, 24), d.title, 16, t.m_Text, plUiTextHAlign::Left, plUiFontSlot::SemiBold);
+    Mono(plUiRect(x + width * 0.5f, y, width * 0.5f, 24), std::format("{}  v{}", d.id, d.revision), 11, t.m_TextFaint,
+      plUiTextHAlign::Right);
+    y += 32;
+    const float tabWidth = width / static_cast<float>(d.metrics.size());
+    for (std::size_t i = 0; i < d.metrics.size(); ++i)
+    {
+      const auto& metric = d.metrics[i];
+      const plUiRect tab(x + tabWidth * static_cast<float>(i), y, tabWidth - 3, 28);
+      bool hovered = false;
+      if (metric.Supported() && m_Ui.ButtonBehavior(m_Ui.GetId(0x4B000000ull + i), tab, &hovered))
+      {
+        m_Metric = i;
+      }
+      b.AddRect(tab, m_Metric == i ? t.m_Raised : hovered ? t.m_RowHover : t.m_Surface);
+      if (i == m_Metric)
+      {
+        b.AddRect(plUiRect(tab.x, y + 26, tab.width, 2), t.m_Accent);
+      }
+      Text(
+        tab, metric.Supported() ? metric.name : "Unsupported", 12, m_Metric == i ? t.m_Accent : t.m_TextDim, plUiTextHAlign::Center);
+    }
+    y += 38;
+    if (group.samples.empty())
+    {
+      Text(plUiRect(x, y, width, 36), "No samples in the retained frames", 13, t.m_TextDim);
+      return;
+    }
+
+    const auto& m = d.metrics[m_Metric];
+    const auto presentation = d.Presentation(m_Metric);
+    const bool paired = presentation == pprf::Reference;
+    const bool delta = m.kind == pprf::MetricKind::Delta;
+    const auto initialRow = m_Row;
+    const char* unit = m.unit == pprf::MetricUnit::Ms      ? "ms"
+                       : m.unit == pprf::MetricUnit::Bytes ? "bytes"
+                       : m.unit == pprf::MetricUnit::Ratio ? "ratio"
+                                                           : "count";
+    const auto& samples = group.samples;
+    const auto lower = [&](std::uint64_t frame)
+    { return std::lower_bound(samples.begin(), samples.end(), frame, [](const auto& p, std::uint64_t id) { return p.frame < id; }); };
+    if (m.views & pprf::Chart)
+    {
+      // Bound redraw work even when the core capture is long. Keep the chart
+      // stable while dragging. A table click switches the plotted dimension.
+      std::size_t start = 0, count = 0;
+      RibbonWindow(start, count);
+      if (count > pprf::Group::MaxSamples)
+      {
+        count = pprf::Group::MaxSamples;
+        start = std::min(s.selFirst, s.FrameCount() - count);
+      }
+      const float height =
+        (m.views & pprf::Table) ? std::clamp(rect.height * 0.42f, 110.0f, 320.0f) : std::max(90.0f, rect.height - 131);
+      const plUiRect plot(x, y, width, height);
+      if (presentation == pprf::Grid)
+      {
+        const auto frame = s.Frames()[s.selLast].frame.frameIndex;
+        const auto field = std::lower_bound(
+          group.fields.begin(), group.fields.end(), frame, [](const auto& entry, std::uint64_t id) { return entry.frame < id; });
+        if (field == group.fields.end() || field->frame != frame)
+        {
+          Text(plot, "No retained field at this frame", 13, t.m_TextDim);
+        }
+        else
+        {
+          const float peak = *std::max_element(field->cells.begin(), field->cells.end());
+          const float side = std::min(plot.width / field->width, plot.height / field->height);
+          const float left = plot.x + (plot.width - side * field->width) * 0.5f;
+          const auto mouse = m_Ui.GetInput().m_vMousePos;
+          for (std::size_t i = 0; i < field->cells.size(); ++i)
+          {
+            const auto col = i % field->width;
+            const auto row = i / field->width;
+            const float value = field->cells[i];
+            float intensity = peak > 0 ? value / peak : 0;
+            if (m.views & pprf::LogPower)
+            {
+              intensity = std::clamp(1.0f + std::log10(std::max(intensity, 1e-6f)) / 3.0f, 0.0f, 1.0f);
+            }
+            const plUiRect cell(left + side * static_cast<float>(col), plot.y + side * static_cast<float>(row), side, side);
+            b.AddRect(cell, Color(38, 208, 235, static_cast<std::uint8_t>(24 + 231 * intensity)));
+            if (mouse.x >= cell.x && mouse.x < cell.x + side && mouse.y >= cell.y && mouse.y < cell.y + side)
+            {
+              HoverCard(std::format("Column {} / row {}", col, row), std::format("{:.8g} {}", value, unit),
+                std::format("Frame {} / peak {:.6g}", frame, peak));
+            }
+          }
+          const float sizeX = field->width * side;
+          const float sizeY = field->height * side;
+          b.AddRect(plUiRect(left + sizeX * 0.5f, plot.y, 1, sizeY), t.m_Line);
+          b.AddRect(plUiRect(left, plot.y + sizeY * 0.5f, sizeX, 1), t.m_Line);
+        }
+      }
+      else if (presentation == pprf::Lanes || presentation == pprf::Stacked || presentation == pprf::Heatmap)
+      {
+        DrawGroupBands(plot, group, start, count, presentation == pprf::Lanes);
+      }
+      else if (count)
+      {
+        std::vector<PlotSeries> series(paired ? 2 : 1);
+        for (std::size_t k = 0; k < series.size(); ++k)
+        {
+          series[k].color = k ? t.m_Warning : t.m_Accent;
+          series[k].label = d.metrics[m_Metric + k].name;
+          series[k].values.resize(count, std::numeric_limits<float>::quiet_NaN());
+        }
+        const auto end = s.Frames()[start + count - 1].frame.frameIndex;
+        for (auto it = lower(s.Frames()[start].frame.frameIndex); it != samples.end() && it->frame <= end; ++it)
+        {
+          const auto slot = s.SlotOfFrame(it->frame);
+          if (slot >= start && slot < start + count)
+          {
+            for (std::size_t k = 0; k < series.size(); ++k)
+            {
+              series[k].values[slot - start] = static_cast<float>(group.Value(*it, m_Row, m_Metric + k));
+            }
+          }
+        }
+        DrawPlot(m_Ui.GetId("GroupPlot"), plot, std::format("{}  /  {}", d.rows[m_Row], unit), series, start, count, unit, true);
+      }
+      y += height + 8;
+    }
+
+    const auto first = s.Frames()[s.selFirst].frame.frameIndex;
+    const auto last = s.Frames()[s.selLast].frame.frameIndex;
+    const auto cursor = lower(last);
+    const bool present = cursor != samples.end() && cursor->frame == last;
+    const bool lanes = presentation == pprf::Lanes;
+    struct Summary
+    {
+      double sum = 0, peak = 0, latest = 0;
+      std::size_t runs = 0;
+    };
+    std::array<Summary, 16> stats{};
+    std::size_t seen = 0;
+    std::uint64_t previous = 0;
+    for (auto it = lower(first); it != samples.end() && it->frame <= last; ++it)
+    {
+      ++seen;
+      for (std::size_t row = 0; row < d.rows.size(); ++row)
+      {
+        auto& a = stats[row];
+        const double value = group.Value(*it, row, m_Metric);
+        if (lanes && value == 1 && (a.latest == 0 || it->frame - previous != 1))
+        {
+          ++a.runs;
+        }
+        a.latest = value;
+        a.sum += a.latest;
+        a.peak = std::max(a.peak, a.latest);
+      }
+      previous = it->frame;
+    }
+    const bool partial = !seen || last - first != seen - 1;
+    // A discontinuity must not turn a capture pause into idle time. Use the
+    // closing frame's own duration so appending frames cannot change the rate.
+    double seconds = 0;
+    if (delta && !partial && seen == s.SelectedFrames())
+    {
+      const auto begin = s.FrameBeginUs(s.selFirst);
+      const auto end = s.FrameBeginUs(s.selLast);
+      const auto closing = s.Frames()[s.selLast].frame.cpuUs;
+      if (closing && (end > begin || seen == 1))
+      {
+        seconds = (static_cast<double>(end - begin) + closing) / 1000000.0;
+      }
+    }
+    std::string coverage = std::format("{} sample{} in selection{}", seen, seen == 1 ? "" : "s", partial ? "  /  incomplete" : "");
+    if (group.evicted)
+    {
+      coverage += std::format("  /  {} expired", group.evicted);
+    }
+    if (presentation && !present)
+    {
+      coverage += "  /  no sample at cursor";
+    }
+    if (!(m.views & pprf::Table) && d.rows.size() > 1)
+    {
+      float right = x + width;
+      if (ToolButtonRight(right, y, "Next row"))
+      {
+        m_Row = (m_Row + 1) % d.rows.size();
+      }
+    }
+    auto& filter = m_GroupFilters[group.slot];
+    const bool showFilter = (m.views & pprf::Table) && width > 430 && d.rows.size() > 1;
+    const float filterWidth = showFilter ? 180.0f : 0.0f;
+    Text(plUiRect(x, y, width - filterWidth, 23), coverage, 12, partial || group.evicted ? t.m_Warning : t.m_TextDim);
+    if (showFilter)
+    {
+      plUiTextEditOptions options;
+      options.m_bSearch = true;
+      options.m_sPlaceholder = "Filter rows";
+      plUiTextEdit::Draw(
+        m_Ui, m_Ui.GetId(0x4D000000ull + group.slot), plUiRect(x + width - filterWidth, y, filterWidth, 24), filter, options);
+    }
+    y += 28;
+    if (!(m.views & pprf::Table) || y + 30 > rect.y + rect.height)
+    {
+      return;
+    }
+
+    const bool showRate = delta && !paired && width >= 620;
+    const float col = width * (paired || showRate ? 0.15f : 0.21f);
+    const auto cell = [&](float top, int i) { return plUiRect(x + width - 16 - col * (3 - i), top, col - 4, 28); };
+    b.AddRect(plUiRect(x, y, width, 28), t.m_Surface);
+    Text(plUiRect(x + 10, y, width * (paired ? 0.18f : 0.32f), 28), d.dimension, 12, t.m_TextDim);
+    if (paired)
+    {
+      Text(
+        plUiRect(x + width * 0.21f, y, width * 0.30f, 28), std::format("Cursor / {}", d.metrics[m_Metric + 1].name), 12, t.m_TextDim);
+    }
+    Text(cell(y, 0), lanes ? "Active frames" : std::format("{} ({})", delta ? "Sum" : "Last", unit), 12, t.m_TextDim,
+      plUiTextHAlign::Right);
+    Text(cell(y, 1), lanes ? "Sample share" : "Average", 12, t.m_TextDim, plUiTextHAlign::Right);
+    Text(cell(y, 2), lanes ? "Runs" : "Peak", 12, t.m_TextDim, plUiTextHAlign::Right);
+    if (showRate)
+    {
+      Text(cell(y, -1), std::format("{} / s", unit), 12, t.m_TextDim, plUiTextHAlign::Right);
+    }
+    y += 28;
+    const plUiRect body(x, y, width, std::max(1.0f, rect.y + rect.height - y - 8));
+    const std::string_view query(filter.m_sText.c_str(), filter.m_sText.size());
+    const auto visible = [&](const auto& name) { return !showFilter || ContainsNoCase(name, query); };
+    const auto matches = std::count_if(d.rows.begin(), d.rows.end(), visible);
+    const float content = static_cast<float>(matches) * 30;
+    if (initialRow != m_Row && visible(d.rows[m_Row]))
+    {
+      const auto before = std::count_if(d.rows.begin(), d.rows.begin() + m_Row, visible);
+      m_GroupScroll = 30.0f * static_cast<float>(before);
+    }
+    if (!matches)
+    {
+      Text(body, "No matching rows", 12, t.m_TextDim);
+    }
+    // A chart click can jump beyond the final page. Clamp before the first
+    // draw so both immediate selection and restored selection show the same rows.
+    m_GroupScroll = std::clamp(m_GroupScroll, 0.0f, std::max(0.0f, content - body.height));
+    float top = m_Ui.BeginScrollArea(m_Ui.GetId("GroupRows"), body, content, m_GroupScroll, false);
+    for (std::size_t i = 0; i < d.rows.size(); ++i)
+    {
+      if (!visible(d.rows[i]))
+      {
+        continue;
+      }
+      const plUiRect row(x, top, width - 6, 30);
+      bool hovered = false;
+      if (m_Ui.ButtonBehavior(m_Ui.GetId(0x4C000000ull + i), row, &hovered))
+      {
+        m_Row = i;
+      }
+      if (i == m_Row || hovered)
+      {
+        b.AddRect(row, i == m_Row ? t.m_Raised : t.m_RowHover);
+      }
+      if (i == m_Row)
+      {
+        b.AddRect(plUiRect(x, top + 6, 3, 18), t.m_Accent);
+      }
+      const bool stacked = presentation == pprf::Stacked;
+      if (stacked)
+      {
+        b.AddRect(plUiRect(x + 10, top + 10, 8, 8), GroupKeyColor(i), 2);
+      }
+      Text(plUiRect(x + (stacked ? 24 : 10), top, width * (paired ? 0.18f : 0.32f), 28), d.rows[i], 13,
+        i == m_Row ? t.m_Accent : t.m_Text);
+      if (paired)
+      {
+        const float left = x + width * 0.21f, span = width * 0.29f;
+        if (present)
+        {
+          const double current = group.Value(*cursor, i, m_Metric), ref = group.Value(*cursor, i, m_Metric + 1);
+          const double scale = std::max(current, ref);
+          b.AddRect(plUiRect(left, top + 21, span, 4), t.m_Line);
+          if (scale > 0)
+          {
+            b.AddRect(plUiRect(left, top + 21, span * static_cast<float>(current / scale), 4), t.m_Accent);
+            b.AddRect(plUiRect(left + span * static_cast<float>(ref / scale) - 1, top + 18, 2, 10), t.m_Warning);
+          }
+          Mono(plUiRect(left, top, span, 18), std::format("{:.2f} / {:.2f}", current, ref), 11, t.m_Text);
+        }
+        else
+        {
+          Text(plUiRect(left, top, span, 28), "-", 12, t.m_TextDim);
+        }
+      }
+      const auto& a = stats[i];
+      if (showRate)
+      {
+        const auto rate = seconds > 0 ? std::format("{:.2f}", a.sum / seconds) : std::string("-");
+        Mono(cell(top, -1), rate, 12, t.m_Text, plUiTextHAlign::Right);
+      }
+      const auto value = [&](int index, double v)
+      {
+        std::string text = "-";
+        if (seen)
+        {
+          if ((delta || lanes) && index != 1)
+          {
+            text = FmtCount(static_cast<std::uint64_t>(v));
+          }
+          else
+          {
+            text = lanes ? std::format("{:.1f}%", 100 * v) : std::format("{:.2f}", v);
+          }
+        }
+        Mono(cell(top, index), text, 12, t.m_Text, plUiTextHAlign::Right);
+      };
+      value(0, delta || lanes ? a.sum : a.latest);
+      value(1, seen ? a.sum / static_cast<double>(seen) : 0);
+      value(2, lanes ? static_cast<double>(a.runs) : a.peak);
+      m_Ui.HLine(x, top + 29, width, t.m_Line);
+      top += 30;
+    }
+    m_Ui.EndScrollArea(body, content, m_GroupScroll);
+  }
+} // namespace ppv

@@ -37,6 +37,7 @@ namespace pprf
     Objects,
     LeakReport,
     DeepStatus,
+    Group = 19, // optional declarative views, capability bit 19
 
     // viewer -> producer
     Subscribe = 64,

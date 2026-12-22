@@ -170,6 +170,7 @@ namespace ppv
     m_wake();
 
     std::vector<char> buffer(256 * 1024);
+    bool overflow = false;
     while (!m_quit)
     {
       const int n = recv(sock, buffer.data(), static_cast<int>(buffer.size()), 0);
@@ -177,6 +178,11 @@ namespace ppv
         break;
       {
         std::lock_guard lock(m_mutex);
+        if (m_received.size() + n > 32u * 1024 * 1024)
+        {
+          overflow = true;
+          break;
+        }
         m_received.insert(m_received.end(), buffer.begin(), buffer.begin() + n);
       }
       m_wake();
@@ -184,7 +190,7 @@ namespace ppv
 
     if (!m_quit)
     {
-      SetError("The application closed the connection.");
+      SetError(overflow ? "Live receive buffer exceeded 32 MiB." : "The application closed the connection.");
       m_state = State::Closed;
       const std::uintptr_t s = m_socket.exchange(kNoSocket);
       if (s != kNoSocket)
