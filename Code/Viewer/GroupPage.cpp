@@ -18,6 +18,7 @@ namespace ppv
       const auto& saved = m_Session->cap.groupViews[groups[index].slot];
       m_Row = saved ? saved->row : 0;
       m_Nonzero[groups[index].slot] = saved && saved->nonzero;
+      m_ValueFilters[groups[index].slot] = saved ? saved->filter : pprf::ValueFilter{};
       m_Metric = saved ? saved->metric : 0;
       const auto& metrics = groups[index].desc.metrics;
       if (m_Metric >= metrics.size() || !metrics[m_Metric].Supported())
@@ -40,6 +41,7 @@ namespace ppv
       s.cap.groupSelection = pprf::GroupSelection{s.cap.GetGroups()[m_Group].slot, static_cast<std::uint8_t>(m_Metric),
         static_cast<std::uint8_t>(m_Row), s.Frames()[s.selFirst].frame.frameIndex, s.Frames()[s.selLast].frame.frameIndex};
       s.cap.groupSelection->nonzero = m_Nonzero[s.cap.groupSelection->slot];
+      s.cap.groupSelection->filter = m_ValueFilters[s.cap.groupSelection->slot];
       s.cap.groupViews[s.cap.groupSelection->slot] = s.cap.groupSelection;
     }
   }
@@ -116,7 +118,8 @@ namespace ppv
       {
         const auto frame = s.Frames()[s.selLast].frame.frameIndex;
         const auto point = lower(frame);
-        if (point == samples.end() || point->frame != frame)
+        const bool observed = point != samples.end() && point->frame == frame;
+        if (!observed && presentation != pprf::PointsXY)
         {
           Text(plot, "No observation here. Choose Prev or Next for the selected row.", 13, t.m_TextDim);
         }
@@ -135,19 +138,46 @@ namespace ppv
           };
           // Unconnected samples never imply motion through an unobserved interval.
           auto trail = point;
-          for (int i = 0; i < 128 && trail != samples.begin(); ++i)
+          int age = 0;
+          while (age < 64 && trail != samples.begin())
           {
             --trail;
             if (trail->frame < s.Frames()[s.selFirst].frame.frameIndex)
             {
               break;
             }
-            if (group.Value(*trail, m_Row, 0))
+            ++age;
+            for (std::size_t row = 0; row < d.rows.size(); ++row)
             {
-              b.AddRect(location(*trail, m_Row, 3), t.m_TextDim, 2);
+              if (!group.Value(*trail, row, 0))
+              {
+                continue;
+              }
+              const auto marker = location(*trail, row, row == m_Row ? 5.0f : 3.0f);
+              auto color = GroupKeyColor(row);
+              color.a = static_cast<std::uint8_t>(248 - 3 * age);
+              b.AddRect(marker, color, 2);
+              bool hovered = false;
+              if (m_Ui.ButtonBehavior(m_Ui.GetId(0x51000000ull + age * 16 + row), marker, &hovered))
+              {
+                const auto slot = s.SlotOfFrame(trail->frame);
+                if (slot < s.FrameCount() && s.Frames()[slot].frame.frameIndex == trail->frame)
+                {
+                  m_Row = row;
+                  SelectFrames(slot, slot);
+                  return;
+                }
+              }
+              if (hovered)
+              {
+                HoverCard(d.rows[row], std::format("Frame {}", trail->frame),
+                  std::format("({:.4f}, {:.4f})", group.Value(*trail, row, 1), group.Value(*trail, row, 2)));
+              }
             }
           }
-          for (std::size_t i = 0; i < d.rows.size(); ++i)
+          Text(plUiRect(x + 6, y, width - 12, 16), std::format("{} earlier observations  /  click a point to inspect", age), 11,
+            t.m_TextDim);
+          for (std::size_t i = 0; observed && i < d.rows.size(); ++i)
           {
             if (!group.Value(*point, i, 0))
             {
@@ -365,6 +395,7 @@ namespace ppv
     }
     auto& filter = m_GroupFilters[group.slot];
     auto& nonzero = m_Nonzero[group.slot];
+    auto& facet = m_ValueFilters[group.slot];
     const bool showFilter = (m.views & pprf::Table) && width > 430 && d.rows.size() > 1;
     const float filterWidth = showFilter ? 180.0f : 0.0f;
     float right = x + width - filterWidth - 8;
@@ -377,6 +408,58 @@ namespace ppv
       }
       const bool next = ToolButtonRight(right, y, "Next");
       const bool prev = ToolButtonRight(right, y, "Prev");
+      // A reference is local to this capture and valid only at the exact observation.
+      const auto& groups = s.cap.GetGroups();
+      for (std::size_t column = 0; column < d.metrics.size(); ++column)
+      {
+        if (d.Presentation(column) != pprf::RowLink)
+        {
+          continue;
+        }
+
+        const auto link = present ? static_cast<std::size_t>(group.Value(*cursor, m_Row, column)) : 0;
+        const auto target = std::find_if(groups.begin(), groups.end(),
+          [&](const auto& candidate)
+          {
+            if (!link || candidate.desc.id != d.metrics[column].name || link > candidate.desc.rows.size())
+            {
+              return false;
+            }
+            const auto sample = std::lower_bound(candidate.samples.begin(), candidate.samples.end(), last,
+              [](const auto& entry, std::uint64_t id) { return entry.frame < id; });
+            return sample != candidate.samples.end() && sample->frame == last;
+          });
+        if (ToolButtonRight(right, y, "Follow", plUiButtonStyle::Secondary, target == groups.end()))
+        {
+          RememberGroupSelection();
+          OpenGroup(static_cast<std::size_t>(target - groups.begin()));
+          m_Row = link - 1;
+          m_Nonzero[target->slot] = false;
+          m_ValueFilters[target->slot] = {};
+          m_GroupFilters[target->slot].m_sText.clear();
+          SelectFrames(s.selLast, s.selLast);
+          return;
+        }
+        break;
+      }
+      if (showFilter && facet.column < d.metrics.size())
+      {
+        if (ToolButtonRight(right, y, std::format("Clear {}={}", facet.column + 1, facet.value)))
+        {
+          facet = {};
+          m_GroupScroll = 0;
+        }
+      }
+      else if (showFilter && m.unit == pprf::MetricUnit::Count)
+      {
+        const double value = present ? group.Value(*cursor, m_Row, m_Metric) : -1;
+        const bool valid = value >= 0 && value <= std::numeric_limits<std::uint32_t>::max() && value == std::floor(value);
+        if (ToolButtonRight(right, y, "Match", plUiButtonStyle::Secondary, !valid))
+        {
+          facet = {static_cast<std::uint8_t>(m_Metric), static_cast<std::uint32_t>(value)};
+          m_GroupScroll = 0;
+        }
+      }
       if (prev || next)
       {
         auto it = cursor;
@@ -459,7 +542,13 @@ namespace ppv
     const plUiRect body(x, y, width, std::max(1.0f, rect.y + rect.height - y - 8));
     const std::string_view query(filter.m_sText.c_str(), filter.m_sText.size());
     const auto visible = [&](std::size_t row)
-    { return (!nonzero || width <= 680 || stats[row].peak > 0) && (!showFilter || ContainsNoCase(d.rows[row], query)); };
+    {
+      if (width > 680 && facet.column < d.metrics.size() && (!present || group.Value(*cursor, row, facet.column) != facet.value))
+      {
+        return false;
+      }
+      return (!nonzero || width <= 680 || stats[row].peak > 0) && (!showFilter || ContainsNoCase(d.rows[row], query));
+    };
     std::size_t matches = 0;
     std::size_t before = 0;
     for (std::size_t i = 0; i < d.rows.size(); ++i)

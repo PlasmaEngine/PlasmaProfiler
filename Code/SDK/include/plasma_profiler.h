@@ -145,6 +145,9 @@ enum { PLP_PARENT = 132 };
    outgoing row bits (bit zero is row zero) and an activity count. */
 #define PLP_RELATIONAL_VIEWS 1
 enum { PLP_XY = 136, PLP_LINKS = 144 };
+/* A count gauge named by the destination group ID. Zero means no match.
+   Other values select a one-based row at the exact same retained frame. */
+#define PLP_ROW_LINK 148
 typedef struct {
   const char* name;
   plp_metric_kind kind;

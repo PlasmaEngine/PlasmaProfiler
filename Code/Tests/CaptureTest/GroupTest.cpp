@@ -349,8 +349,17 @@ TEST(RelationalReplay)
   const auto xy = plp_register_group(&points);
   const auto graph = plp_register_group(&links);
   CHECK(xy && graph);
+  auto reference = links;
+  reference.id = "test.reference";
+  reference.metrics[0].views = PLP_CHART | PLP_TABLE | PLP_ROW_LINK;
+  reference.metrics[0].name = points.id;
+  const auto relation = plp_register_group(&reference);
+  CHECK(relation);
   plp_value cells[6]{};
+  cells[0].gauge = 17;
+  CHECK(!plp_group_sample(relation, cells, 4));
   cells[0].gauge = 0.5f;
+  CHECK(!plp_group_sample(relation, cells, 4));
   CHECK(!plp_group_sample(xy, cells, 6));
   CHECK(!plp_group_sample(graph, cells, 4));
   cells[0].gauge = 1;
@@ -364,16 +373,18 @@ TEST(RelationalReplay)
   cells[0].gauge = 2;
   cells[1].gauge = 3;
   CHECK(plp_group_sample(graph, cells, 4));
+  CHECK(plp_group_sample(relation, cells, 4));
   plp_shutdown();
 
   auto capture = Capture::Load(config.capture_path);
-  if (!capture || capture->GetGroups().size() != 2)
+  if (!capture || capture->GetGroups().size() != 3)
   {
     CHECK(false);
     return;
   }
   CHECK_EQ(capture->GetGroups()[0].desc.Presentation(0), PointsXY);
   CHECK_EQ(capture->GetGroups()[1].desc.Presentation(0), Links);
+  CHECK_EQ(capture->GetGroups()[2].desc.Presentation(0), RowLink);
   for (const auto& group : capture->GetGroups())
   {
     CHECK_EQ(group.samples.size(), 1u);
@@ -384,11 +395,13 @@ TEST(RelationalReplay)
   }
   const auto frame = capture->GetGroups()[1].samples.front().frame;
   capture->groupSelection = GroupSelection{1, 0, 1, frame, frame, true};
+  capture->groupSelection->filter = {1, 3};
   for (auto format : {FileFormat::V2, FileFormat::V3, FileFormat::V3Zstd})
   {
     CHECK(capture->Save("relations-copy.plprof", nullptr, format));
     const auto copy = Capture::Load("relations-copy.plprof");
     CHECK(copy && copy->groupSelection && copy->groupSelection->nonzero && copy->groupSelection->row == 1);
+    CHECK(copy && copy->groupSelection && copy->groupSelection->filter.column == 1 && copy->groupSelection->filter.value == 3);
   }
 }
 

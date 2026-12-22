@@ -18,6 +18,7 @@ namespace pprf
   constexpr std::uint8_t ParentColumn = 132;
   constexpr std::uint8_t PointsXY = 136;
   constexpr std::uint8_t Links = 144;
+  constexpr std::uint8_t RowLink = 148;
 
   struct Metric
   {
@@ -73,10 +74,17 @@ namespace pprf
     std::pair<std::uint64_t, std::uint64_t> Run(std::size_t index, std::size_t row) const;
   };
 
+  struct ValueFilter
+  {
+    std::uint8_t column = 255;
+    std::uint32_t value = 0;
+  };
+
   struct GroupSelection
   {
     std::uint8_t slot = 0, metric = 0, row = 0;
     std::uint64_t first = 0, last = 0; // inclusive SDK frame IDs
     bool nonzero = false;
+    ValueFilter filter{};
   };
 }

@@ -15,7 +15,8 @@ namespace pprf
       Selection = 3,
       Coverage = 4,
       Field = 5,
-      NonzeroFilter = 6
+      NonzeroFilter = 6,
+      ExactFilter = 7
     };
 
     struct Cursor
@@ -145,6 +146,10 @@ namespace pprf
       {
         return PointsXY;
       }
+    }
+    if (m.views == (Chart | Table | RowLink) && m.unit == MetricUnit::Count && m.name != id)
+    {
+      return RowLink;
     }
     if (m.views == (Chart | Table | ParentColumn) && m.unit == MetricUnit::Count && index + 1 == metrics.size())
     {
@@ -327,6 +332,18 @@ namespace pprf
       group.evicted = lost;
       return true;
     }
+    if (tag == ExactFilter)
+    {
+      const ValueFilter filter{r.Byte(), r.Word()};
+      if (!r.Done() || !groupSelection || groupSelection->slot != slot || filter.column >= d.metrics.size() ||
+          !d.metrics[filter.column].Supported() || d.metrics[filter.column].unit != MetricUnit::Count)
+      {
+        return false;
+      }
+      groupSelection->filter = filter;
+      groupViews[slot] = groupSelection;
+      return true;
+    }
     if (tag == NonzeroFilter)
     {
       // Optional local hint immediately following its ordinary selection.
@@ -375,6 +392,10 @@ namespace pprf
           return false;
         }
         const auto column = i % d.metrics.size();
+        if (d.Presentation(column) == RowLink && (v > 16 || v != std::floor(v)))
+        {
+          return false;
+        }
         if (relation == PointsXY && column < 3 && (v > 1 || (column == 0 && v != 0 && v != 1)))
         {
           return false;
@@ -503,6 +524,16 @@ namespace pprf
         w.U8(Grammar);
         w.U8(NonzeroFilter);
         w.U8(view.slot);
+        w.EndPacket();
+      }
+      if (view.filter.column != 255)
+      {
+        w.BeginPacket(PacketType::Group);
+        w.U8(Grammar);
+        w.U8(ExactFilter);
+        w.U8(view.slot);
+        w.U8(view.filter.column);
+        w.U32(view.filter.value);
         w.EndPacket();
       }
     };

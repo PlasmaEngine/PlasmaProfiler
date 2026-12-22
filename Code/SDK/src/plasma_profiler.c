@@ -568,6 +568,7 @@ typedef struct
   uint32_t lanes;
   uint32_t has_parent;
   uint32_t relation;
+  uint32_t row_links;
   int grid;
   struct
   {
@@ -649,6 +650,14 @@ plp_group plp_register_group(const plp_group_desc* d)
         return 0;
       switch (m->views & ~(PLP_CHART | PLP_TABLE))
       {
+        case PLP_ROW_LINK:
+          if (m->kind != PLP_GAUGE_F32 || m->unit != PLP_COUNT || !plp_valid_label(m->name, 1) ||
+              !strcmp(m->name, d->id) || temp.row_links)
+          {
+            return 0;
+          }
+          temp.row_links = 1u << i;
+          break;
         case PLP_XY:
         case PLP_LINKS:
         {
@@ -781,6 +790,11 @@ static int plp_submit_matrix(plp_group handle, const plp_value* values, uint32_t
         if (v != 1.0f || active_row == j / group->metrics)
           goto done;
         active_row = j / group->metrics;
+      }
+      if ((group->row_links & (1u << (j % group->metrics))) &&
+          (v > PLP_MAX_ROWS || v != (float)(uint32_t)v))
+      {
+        goto done;
       }
       if (group->relation == PLP_XY && j % group->metrics < 3 &&
           (v > 1 || (j % group->metrics == 0 && v != 0 && v != 1)))

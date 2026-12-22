@@ -201,6 +201,7 @@ namespace ppv
     float m_RailScroll = 0, m_GroupScroll = 0;
     std::array<plUiTextEditState, 8> m_GroupFilters;
     std::array<bool, 8> m_Nonzero{};
+    std::array<pprf::ValueFilter, 8> m_ValueFilters{};
     bool m_RevealGroupRow = false;
     float m_fInspectorWidth = 340.0f;
     std::vector<std::string> m_Recent;

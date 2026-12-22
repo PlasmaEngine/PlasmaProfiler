@@ -341,6 +341,10 @@ namespace ppv
         group.desc.revision, m_Metric, m_Row, hint.first, hint.last, group.samples.size(), m_Session->cap.SkippedGroups());
       plUiLog::Info("Presentation {} at frame {}.", static_cast<unsigned>(group.desc.Presentation(m_Metric)), hint.last);
       plUiLog::Info("Nonzero filter {}.", hint.nonzero ? "on" : "off");
+      if (hint.filter.column != 255)
+      {
+        plUiLog::Info("Count facet {} value {}.", static_cast<unsigned>(hint.filter.column), hint.filter.value);
+      }
     }
     if (!options.saveSnapshotCapture.empty())
     {
@@ -486,6 +490,7 @@ namespace ppv
     m_Session = std::move(session);
     m_Group = m_Metric = m_Row = 0;
     m_Nonzero.fill(false);
+    m_ValueFilters.fill({});
     m_RailScroll = m_GroupScroll = 0;
     for (auto& filter : m_GroupFilters)
     {
