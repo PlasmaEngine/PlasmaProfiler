@@ -408,7 +408,7 @@ TEST(RelationalReplay)
   capture->groupSelection = GroupSelection{1, 0, 1, frame, frame, true};
   capture->groupSelection->filter = {1, 3};
   capture->groupViews[2] = GroupSelection{2, 1, 0, frame, frame};
-  capture->groupViews[2]->options = {0, 1, 5000000000ull};
+  capture->groupViews[2]->options = {0, 1, 5000000000ull, 3, true, true};
   for (auto format : {FileFormat::V2, FileFormat::V3, FileFormat::V3Zstd})
   {
     CHECK(capture->Save("relations-copy.plprof", nullptr, format));
@@ -417,6 +417,8 @@ TEST(RelationalReplay)
     CHECK(copy && copy->groupSelection && copy->groupSelection->filter.column == 1 && copy->groupSelection->filter.value == 3);
     CHECK(copy && copy->GetGroups().size() == 4 && copy->GetGroups()[3].desc.Presentation(0) == Interval);
     CHECK(copy && copy->groupViews[2] && copy->groupViews[2]->options.minimum == 5000000000ull);
+    CHECK(copy && copy->groupViews[2] && copy->groupViews[2]->options.sortColumn == 3 && copy->groupViews[2]->options.ascending);
+    CHECK(copy && copy->groupViews[2] && copy->groupViews[2]->options.difference);
   }
 }
 

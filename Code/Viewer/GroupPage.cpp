@@ -94,6 +94,12 @@ namespace ppv
     const auto& m = d.metrics[m_Metric];
     const auto presentation = d.Presentation(m_Metric);
     const bool paired = presentation == pprf::Reference;
+    const bool difference = paired && view.difference;
+    const auto measure = [&](const pprf::GroupSample& sample, std::size_t row)
+    {
+      const double raw = group.Value(sample, row, m_Metric);
+      return difference ? raw - group.Value(sample, row, m_Metric + 1) : raw;
+    };
     const bool delta = m.kind == pprf::MetricKind::Delta;
     const auto initialRow = m_Row;
     const char* unit = m.unit == pprf::MetricUnit::Ms      ? "ms"
@@ -134,11 +140,30 @@ namespace ppv
           {
             return group.Value(sample, row, 0) && group.Value(sample, row, vertical) <= 1;
           };
-          const float w = std::max(1.0f, plot.width - 32);
+          const bool depth = d.HasThirdAxis() && plot.width >= 520;
+          const std::size_t depthColumn = 6 - horizontal - vertical;
+          const float w = std::max(1.0f, plot.width - 32 - (depth ? 142.0f : 0.0f));
           const float h = std::max(1.0f, plot.height - 32);
           b.AddRect(plot, t.m_Surface);
           b.AddRect(plUiRect(plot.x + 16 + w / 2, plot.y, 1, plot.height), t.m_Line);
-          b.AddRect(plUiRect(plot.x, plot.y + 16 + h / 2, plot.width, 1), t.m_Line);
+          b.AddRect(plUiRect(plot.x, plot.y + 16 + h / 2, w + 32, 1), t.m_Line);
+          // Keep the unprojected coordinate visible. Equal planar positions can
+          // still be distinguished by selecting a row or changing the plane.
+          const float rail = plot.x + w + 48;
+          if (depth)
+          {
+            b.AddRect(plUiRect(rail, plot.y + 16, 2, h), t.m_Line);
+            Text(plUiRect(rail + 10, y + 4, 112, 32), d.metrics[depthColumn].name, 11, t.m_TextDim);
+          }
+          const auto depthMark = [&](const auto& sample, Color color, float size)
+          {
+            if (!depth || group.Value(sample, m_Row, depthColumn) > 1)
+            {
+              return;
+            }
+            const auto z = static_cast<float>(group.Value(sample, m_Row, depthColumn));
+            b.AddRect(plUiRect(rail - size, plot.y + 16 + (1 - z) * h - 2, size * 2, 4), color, 2);
+          };
           const auto location = [&](const auto& sample, std::size_t row, float radius)
           {
             const float px = static_cast<float>(group.Value(sample, row, horizontal));
@@ -166,6 +191,10 @@ namespace ppv
               auto color = GroupKeyColor(row);
               color.a = static_cast<std::uint8_t>(248 - 3 * age);
               b.AddRect(marker, color, 2);
+              if (row == m_Row)
+              {
+                depthMark(*trail, color, 5);
+              }
               bool hovered = false;
               if (m_Ui.ButtonBehavior(m_Ui.GetId(0x51000000ull + age * 16 + row), marker, &hovered))
               {
@@ -199,6 +228,12 @@ namespace ppv
               m_Row = i;
             }
             b.AddRect(hit, m_Row == i ? t.m_Accent : GroupKeyColor(i), 7);
+            if (depth && m_Row == i && group.Value(*point, i, depthColumn) <= 1)
+            {
+              depthMark(*point, t.m_Accent, 10);
+              Text(plUiRect(rail + 10, y + 38, 112, 20),
+                std::format("{}  {:.4f}", d.rows[i], group.Value(*point, i, depthColumn)), 12, t.m_Accent);
+            }
             if (hovered)
             {
               HoverCard(d.rows[i], std::format("{} {:.4f}", d.metrics[horizontal].name, group.Value(*point, i, horizontal)),
@@ -389,7 +424,7 @@ namespace ppv
       }
       else if (count)
       {
-        std::vector<PlotSeries> series(paired ? 2 : 1);
+        std::vector<PlotSeries> series(paired && !difference ? 2 : 1);
         for (std::size_t k = 0; k < series.size(); ++k)
         {
           series[k].color = k ? t.m_Warning : t.m_Accent;
@@ -404,11 +439,14 @@ namespace ppv
           {
             for (std::size_t k = 0; k < series.size(); ++k)
             {
-              series[k].values[slot - start] = static_cast<float>(group.Value(*it, m_Row, m_Metric + k));
+              const double value = k ? group.Value(*it, m_Row, m_Metric + k) : measure(*it, m_Row);
+              series[k].values[slot - start] = static_cast<float>(value);
             }
           }
         }
-        DrawPlot(m_Ui.GetId("GroupPlot"), plot, std::format("{}  /  {}", d.rows[m_Row], unit), series, start, count, unit, true);
+        const auto title = difference ? std::format("{}  /  {} minus {}", d.rows[m_Row], m.name, d.metrics[m_Metric + 1].name)
+                                      : std::format("{}  /  {}", d.rows[m_Row], unit);
+        DrawPlot(m_Ui.GetId("GroupPlot"), plot, title, series, start, count, unit, true);
       }
       y += height + 8;
     }
@@ -422,6 +460,7 @@ namespace ppv
     {
       double sum = 0, peak = 0, latest = 0;
       std::size_t runs = 0;
+      bool nonzero = false;
     };
     std::array<Summary, 16> stats{};
     std::size_t seen = 0;
@@ -432,14 +471,15 @@ namespace ppv
       for (std::size_t row = 0; row < d.rows.size(); ++row)
       {
         auto& a = stats[row];
-        const double value = group.Value(*it, row, m_Metric);
+        const double value = measure(*it, row);
+        a.nonzero |= value != 0;
         if (lanes && value == 1 && (a.latest == 0 || it->frame - previous != 1))
         {
           ++a.runs;
         }
         a.latest = value;
         a.sum += a.latest;
-        a.peak = std::max(a.peak, a.latest);
+        a.peak = seen == 1 ? value : std::max(a.peak, value);
       }
       previous = it->frame;
     }
@@ -524,6 +564,10 @@ namespace ppv
         }
         break;
       }
+      if (paired && ToolButtonRight(right, y, difference ? "Both" : "Difference"))
+      {
+        view.difference = !view.difference;
+      }
       if (presentation == pprf::PointsXY && d.HasThirdAxis())
       {
         constexpr const char* planes[] = {"XY", "XZ", "YZ"};
@@ -541,7 +585,7 @@ namespace ppv
           m_GroupScroll = 0;
         }
       }
-      else if (showFilter && m.unit == pprf::MetricUnit::Bytes)
+      else if (showFilter && !difference && m.unit == pprf::MetricUnit::Bytes)
       {
         const double bytes = present ? group.Value(*cursor, m_Row, m_Metric) : 0;
         const bool valid = bytes > 0 && bytes <= 1e12 && bytes == std::floor(bytes);
@@ -560,7 +604,7 @@ namespace ppv
           m_GroupScroll = 0;
         }
       }
-      else if (showFilter && m.unit == pprf::MetricUnit::Count)
+      else if (showFilter && !difference && m.unit == pprf::MetricUnit::Count)
       {
         const double value = present ? group.Value(*cursor, m_Row, m_Metric) : -1;
         const bool valid = value >= 0 && value <= std::numeric_limits<std::uint32_t>::max() && value == std::floor(value);
@@ -584,7 +628,7 @@ namespace ppv
             --it;
           }
           const auto activity = presentation == pprf::Interval ? m_Metric + 1 : m_Metric;
-          if (group.Value(*it, m_Row, activity) > 0)
+          if (difference ? measure(*it, m_Row) != 0 : group.Value(*it, m_Row, activity) > 0)
           {
             const auto slot = s.SlotOfFrame(it->frame);
             if (slot < s.FrameCount() && s.Frames()[slot].frame.frameIndex == it->frame)
@@ -641,10 +685,26 @@ namespace ppv
       Text(
         plUiRect(x + width * 0.21f, y, width * 0.30f, 28), std::format("Cursor / {}", d.metrics[m_Metric + 1].name), 12, t.m_TextDim);
     }
-    Text(cell(y, 0), lanes ? "Active frames" : std::format("{} ({})", delta ? "Sum" : "Last", unit), 12, t.m_TextDim,
-      plUiTextHAlign::Right);
-    Text(cell(y, 1), lanes ? "Sample share" : "Average", 12, t.m_TextDim, plUiTextHAlign::Right);
-    Text(cell(y, 2), lanes ? "Runs" : "Peak", 12, t.m_TextDim, plUiTextHAlign::Right);
+    const auto header = [&](std::uint8_t column, std::string label)
+    {
+      const auto bounds = cell(y, column - 1);
+      bool hovered = false;
+      if (m_Ui.ButtonBehavior(m_Ui.GetId(0x53000000ull + column), bounds, &hovered))
+      {
+        const bool same = view.sortColumn == column;
+        view.sortColumn = same && view.ascending ? 0 : column;
+        view.ascending = same && !view.ascending;
+        m_GroupScroll = 0;
+      }
+      if (view.sortColumn == column)
+      {
+        label += view.ascending ? "  ^" : "  v";
+      }
+      Text(bounds, label, 12, hovered || view.sortColumn == column ? t.m_Accent : t.m_TextDim, plUiTextHAlign::Right);
+    };
+    header(1, lanes ? "Active frames" : std::format("{} ({})", delta ? "Sum" : "Last", unit));
+    header(2, lanes ? "Sample share" : "Average");
+    header(3, lanes ? "Runs" : "Peak");
     if (showRate)
     {
       Text(cell(y, -1), std::format("{} / s", unit), 12, t.m_TextDim, plUiTextHAlign::Right);
@@ -663,25 +723,48 @@ namespace ppv
       {
         return false;
       }
-      return (!nonzero || width <= 680 || stats[row].peak > 0) && (!showFilter || ContainsNoCase(d.rows[row], query));
+      return (!nonzero || width <= 680 || stats[row].nonzero) && (!showFilter || ContainsNoCase(d.rows[row], query));
     };
     std::size_t matches = 0;
-    std::size_t before = 0;
+    std::array<std::size_t, 16> order{};
     for (std::size_t i = 0; i < d.rows.size(); ++i)
     {
       if (visible(i))
       {
-        ++matches;
-        if (i < m_Row)
-        {
-          ++before;
-        }
+        order[matches++] = i;
       }
+    }
+
+    // Order visual rows only. Links, colours, selection and parent references
+    // always address the original producer ordinal, including when values tie.
+    if (view.sortColumn && seen)
+    {
+      const auto key = [&](std::size_t i)
+      {
+        const auto& item = stats[i];
+        if (view.sortColumn == 3)
+        {
+          return lanes ? static_cast<double>(item.runs) : item.peak;
+        }
+        // All rows have the same sample count, so sums also order averages.
+        return view.sortColumn == 2 || delta || lanes ? item.sum : item.latest;
+      };
+      std::sort(order.begin(), order.begin() + matches, [&](std::size_t a, std::size_t b)
+      {
+        const auto left = key(a);
+        const auto right = key(b);
+        if (left == right)
+        {
+          return a < b;
+        }
+        return view.ascending ? left < right : left > right;
+      });
     }
     const float content = static_cast<float>(matches) * 30;
     if ((m_RevealGroupRow || initialRow != m_Row) && visible(m_Row))
     {
-      m_GroupScroll = 30.0f * static_cast<float>(before);
+      const auto selected = std::find(order.begin(), order.begin() + matches, m_Row);
+      m_GroupScroll = 30.0f * static_cast<float>(selected - order.begin());
     }
     m_RevealGroupRow = false;
     if (!matches)
@@ -692,12 +775,9 @@ namespace ppv
     // draw so both immediate selection and restored selection show the same rows.
     m_GroupScroll = std::clamp(m_GroupScroll, 0.0f, std::max(0.0f, content - body.height));
     float top = m_Ui.BeginScrollArea(m_Ui.GetId("GroupRows"), body, content, m_GroupScroll, false);
-    for (std::size_t i = 0; i < d.rows.size(); ++i)
+    for (std::size_t rank = 0; rank < matches; ++rank)
     {
-      if (!visible(i))
-      {
-        continue;
-      }
+      const auto i = order[rank];
       const plUiRect row(x, top, width - 6, 30);
       bool hovered = false;
       if (m_Ui.ButtonBehavior(m_Ui.GetId(0x4C000000ull + i), row, &hovered))

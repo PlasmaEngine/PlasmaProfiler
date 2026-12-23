@@ -341,6 +341,8 @@ namespace ppv
         group.desc.revision, m_Metric, m_Row, hint.first, hint.last, group.samples.size(), m_Session->cap.SkippedGroups());
       plUiLog::Info("Presentation {} at frame {}.", static_cast<unsigned>(group.desc.Presentation(m_Metric)), hint.last);
       plUiLog::Info("Nonzero filter {}.", hint.nonzero ? "on" : "off");
+      plUiLog::Info("Row order {} ascending {} difference {}.", static_cast<unsigned>(hint.options.sortColumn),
+        hint.options.ascending, hint.options.difference);
       plUiLog::Info("Plane {} byte column {} minimum {}.", static_cast<unsigned>(hint.options.plane),
         static_cast<unsigned>(hint.options.byteColumn), hint.options.minimum);
       if (hint.filter.column != 255)

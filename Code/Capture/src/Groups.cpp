@@ -17,7 +17,8 @@ namespace pprf
       Field = 5,
       NonzeroFilter = 6,
       ExactFilter = 7,
-      LocalOptions = 8
+      LocalOptions = 8,
+      RowOrder = 9
     };
 
     struct Cursor
@@ -347,6 +348,20 @@ namespace pprf
       group.evicted = lost;
       return true;
     }
+    if (tag == RowOrder)
+    {
+      const auto column = r.Byte();
+      const auto flags = r.Byte();
+      if (!r.Done() || !groupSelection || groupSelection->slot != slot || column > 3 || flags > 3 || (!column && (flags & 1)))
+      {
+        return false;
+      }
+      groupSelection->options.sortColumn = column;
+      groupSelection->options.ascending = (flags & 1) != 0;
+      groupSelection->options.difference = (flags & 2) != 0;
+      groupViews[slot] = groupSelection;
+      return true;
+    }
     if (tag == LocalOptions)
     {
       const ViewOptions options{r.Byte(), r.Byte(), r.Index()};
@@ -575,6 +590,16 @@ namespace pprf
         w.U8(view.options.plane);
         w.U8(view.options.byteColumn);
         w.U64(view.options.minimum);
+        w.EndPacket();
+      }
+      if (view.options.sortColumn || view.options.difference)
+      {
+        w.BeginPacket(PacketType::Group);
+        w.U8(Grammar);
+        w.U8(RowOrder);
+        w.U8(view.slot);
+        w.U8(view.options.sortColumn);
+        w.U8(static_cast<std::uint8_t>((view.options.ascending ? 1 : 0) | (view.options.difference ? 2 : 0)));
         w.EndPacket();
       }
     };

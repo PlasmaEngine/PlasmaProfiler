@@ -87,6 +87,10 @@ namespace pprf
     std::uint8_t plane = 0;
     std::uint8_t byteColumn = 255;
     std::uint64_t minimum = 0;
+    // Zero keeps producer order. Columns 1..3 are total/last, average and peak/runs.
+    std::uint8_t sortColumn = 0;
+    bool ascending = false;
+    bool difference = false;
   };
 
   struct GroupSelection
