@@ -32,6 +32,10 @@ namespace ppv
 
     std::string FmtValue(double value, std::string_view unit)
     {
+      if (value < 0)
+      {
+        return "-" + FmtValue(-value, unit);
+      }
       if (unit == "bytes")
         return FmtBytes(static_cast<std::uint64_t>(std::max(value, 0.0)));
       if (unit == "ms")
@@ -90,7 +94,10 @@ namespace ppv
       return -1;
     }
     if (bFromZero)
+    {
       lo = std::min(lo, 0.0);
+      hi = std::max(hi, 0.0);
+    }
     if (hi - lo < 1e-9)
       hi = lo + std::max(std::abs(lo) * 0.1, 1.0);
     // byte axes step in whole KB, MB or GB so the labels stay round
@@ -110,7 +117,9 @@ namespace ppv
     {
       const float y = plUiMath::Round(yOf(v));
       b.AddRect(plUiRect(plot.x, y, plot.width, 1.0f), T.m_Line);
-      Mono(plUiRect(rect.x + 4.0f, y - 8.0f, 56.0f, 16.0f), FmtValue(v, unit), 10.5f, T.m_TextFaint, plUiTextHAlign::Right);
+      // A sequence of fractional steps can land just below zero.
+      const double tick = std::abs(v) < step * 1e-6 ? 0.0 : v;
+      Mono(plUiRect(rect.x + 4.0f, y - 8.0f, 56.0f, 16.0f), FmtValue(tick, unit), 10.5f, T.m_TextFaint, plUiTextHAlign::Right);
     }
 
     b.PushClip(plot);
