@@ -43,6 +43,17 @@ namespace sampling
   void Events::Add(Provider provider, unsigned op, unsigned version, Tick t, Bytes b)
   {
     if (full) return;
+    if (targetPid)
+    {
+      if (provider != Provider::Perf && provider != Provider::Walk) return;
+      if (provider == Provider::Walk && (op != 32 || b.size() < 16 || Read<Id>(b, 8) != targetPid)) return;
+      // Perf lacks a PID. Bound temporary timestamp/TID/IP joins separately.
+      if (samples.size() >= 500000 || walks.size() >= 100000 || addresses >= 1000000)
+      {
+        full = true;
+        return;
+      }
+    }
     if (samples.size() >= 1000000 || walks.size() >= 1000000 || addresses >= 8000000 ||
         processes.size() + threads.size() + images.size() + debug.size() >= 500000)
     {
@@ -222,6 +233,7 @@ namespace sampling
       const Key key{s.time, s.tid};
       auto w = walks.find(key);
       const Walk* stack = w != walks.end() && !w->second.frames.empty() && w->second.frames.front() == s.ip ? &w->second : nullptr;
+      if (targetPid && (!stack || stack->pid != targetPid)) continue;
       const auto owner = owners.upper_bound({s.tid, s.time});
       const bool known = owner != owners.begin() && std::prev(owner)->first.first == s.tid;
       const Id index = known ? std::prev(owner)->second : stack ? instance(stack->pid, s.time) : Unknown;

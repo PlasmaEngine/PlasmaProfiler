@@ -4,6 +4,7 @@
 #include <evntcons.h>
 #include <sampling/Events.h>
 #include <format>
+#include <future>
 
 namespace sampling
 {
@@ -49,6 +50,23 @@ namespace sampling
         return !self.failed && !self.events.Full();
       }
     };
+  }
+
+  // Consumers never control the session. The controller closes the consumer handle.
+  ULONG Consume(EVENT_TRACE_LOGFILEW& log, Events& events, std::promise<TRACEHANDLE>& opened)
+  {
+    Reader reader{std::move(events)};
+    log.Context = &reader;
+    log.ProcessTraceMode = PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP | PROCESS_TRACE_MODE_REAL_TIME;
+    log.EventRecordCallback = Reader::Record;
+    log.BufferCallback = Reader::Buffer;
+    TRACEHANDLE handle = OpenTraceW(&log);
+    const auto error = GetLastError();
+    opened.set_value(handle);
+    if (handle == INVALID_PROCESSTRACE_HANDLE) return error;
+    const auto status = ProcessTrace(&handle, 1, nullptr, nullptr);
+    events = std::move(reader.events);
+    return reader.failed ? ERROR_OUTOFMEMORY : status;
   }
 
   Trace Import(const std::filesystem::path& etl)

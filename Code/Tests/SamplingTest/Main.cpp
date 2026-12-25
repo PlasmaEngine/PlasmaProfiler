@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <sampling/Events.h>
+#include <sampling/Recorder.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -62,6 +63,74 @@ namespace
     Put(b,0,pid);
     Put(b,4,tid);
     e.Add(Provider::Thread,op,3,t,b);
+  }
+
+  // Explicit opt-in only. Exercise identity checks against the sibling demo
+  // without opening a trace session or using an existing application.
+  void Identity()
+  {
+    wchar_t path[MAX_PATH]{};
+    CHECK(GetModuleFileNameW(nullptr,path,MAX_PATH) < MAX_PATH && *path);
+    auto demo = std::filesystem::path(path).parent_path() / L"LineDemo.exe";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION pi{};
+    CHECK(CreateProcessW(demo.c_str(),nullptr,nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&pi));
+    CloseHandle(pi.hThread);
+    Target t{pi.dwProcessId,0,"LineDemo.exe"};
+    const bool identified = Identify(t);
+    // CreateProcess returns before the loader publishes its module list.
+    Image image;
+    for (int i=0; i<30 && !image.size && Current(t); ++i)
+    {
+      Sleep(5);
+      image = InspectExecutable(t);
+    }
+    auto reused = t;
+    ++reused.created;
+    const bool rejected = !Current(reused) && !InspectExecutable(reused).size;
+    const auto status = WaitForSingleObject(pi.hProcess, 30000);
+    CloseHandle(pi.hProcess);
+    CHECK(identified && t.created);
+    CHECK(image.size && image.build.Valid());
+    CHECK(rejected);
+    CHECK(status == WAIT_OBJECT_0 && !Current(t));
+  }
+
+  void Recording()
+  {
+    Target target{37, 999, "Demo.exe"};
+    Events events(target.pid);
+    events.Executable({0x10000, 0x1000, 0, UINT64_MAX, target.name, {{1}, 4}});
+    Observation(events, 10, 0x10101, 9, 42, 0x10202);
+    Observation(events, 11, 0x10101, 9, 37); // no walk, no proof
+    Observation(events, 12, 0x10101, 9, 37, 0x10202);
+    Observation(events, 13, 0x10202, 9, 37, 0x30000);
+    Observation(events, 14, 0x10101, 9, 42, 0x10202);
+    auto trace = TargetResult(events.Finish(1000), target);
+    CHECK(trace.error.empty() && trace.processes.size() == 1);
+    CHECK(trace.begin == 12 && trace.end == 14);
+    auto& p = trace.processes.front();
+    CHECK(p.pid == target.pid && p.hits.size() == 2 && p.images.size() == 1);
+    CHECK(p.images[0].build.age == 4 && p.hits[0].stacked);
+    CHECK(p.points[p.hits[0].path[1]].rva == 0x201);
+    CHECK(p.points[p.hits[1].path[0]].rva == 0x202);
+    CHECK(p.points[p.hits[1].path[1]].image == sampling::Unknown);
+    CHECK(Query(p,12,13).nodes[0].inclusive == 1);
+    CHECK(!TargetResult(trace, {38,999,target.name}).error.empty());
+    CHECK(!TargetResult(trace, {37,0,target.name}).error.empty());
+    trace.processes.emplace_back();
+    CHECK(!TargetResult(trace, target).error.empty());
+    Target self{GetCurrentProcessId(),0,"SamplingTest.exe"};
+    CHECK(!Identify(self) && !Current(self));
+    Control control;
+    control.cancel = true;
+    CHECK(!Record(target,control).error.empty());
+    control.cancel = false;
+    control.stop = true;
+    CHECK(!Record(target,control).error.empty());
+    const auto status = Availability();
+    std::printf("Recorder preflight: %s\n", status.empty() ? "eligible, not started" : status.c_str());
   }
 
   void Decode()
@@ -234,9 +303,11 @@ int wmain(int argc,wchar_t** argv)
   try
   {
     Decode();
+    Recording();
     Analysis();
     if (argc==4) Symbols(argv[1],argv[2],argv[3]);
-    else if (argc!=1) throw std::runtime_error("SamplingTest [LineDemo.exe LineDemo.pdb main.cpp]");
+    else if (argc==2 && std::wstring_view(argv[1])==L"--identity") Identity();
+    else if (argc!=1) throw std::runtime_error("SamplingTest [--identity | LineDemo.exe LineDemo.pdb main.cpp]");
     std::printf("%d checks passed (%s)\n",checks,argc==4?"including native DIA":"fixtures only");
     return 0;
   }
