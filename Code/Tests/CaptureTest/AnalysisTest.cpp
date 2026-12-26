@@ -5,6 +5,7 @@
 #include "TestMain.h"
 
 #include <pprf/Analysis.h>
+#include <pprf/ScopeCalls.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -111,6 +112,43 @@ TEST(ScopeSelfTime)
   CHECK_NEAR(physics->maxMs, 4.0, 1e-9);
 
   CHECK(AggregateScopes(capture, 999).empty()); // unknown thread
+}
+
+TEST(ScopeContinuationsRequireAdjacentMatchingSegments)
+{
+  const Frame first{10, 1000, 500, 0, 0, 0};
+  const Frame next{11, 1500, 400, 0, 0, 0};
+  const Scope start{7, 100, 400, 1, 0, 5};
+  const Scope tail{7, 0, 300, 1, ScopeFlags::Straddle, 5};
+  auto previous = [&](Frame frame, Scope scope, std::uint64_t thread = 1) {
+    ScopeCalls calls;
+    CHECK_EQ(calls.PreviousUs(first, 1, start), 0u);
+    return calls.PreviousUs(frame, thread, scope);
+  };
+  CHECK_EQ(previous(next, tail), 400u);
+  CHECK_EQ(previous(next, tail, 2), 0u);
+  auto changedFrame = next;
+  ++changedFrame.frameIndex;
+  CHECK_EQ(previous(changedFrame, tail), 0u);
+  changedFrame = next;
+  ++changedFrame.beginUs;
+  CHECK_EQ(previous(changedFrame, tail), 0u);
+
+  auto changed = tail;
+  ++changed.objectId;
+  CHECK_EQ(previous(next, changed), 0u);
+  changed = tail;
+  ++changed.nameId;
+  CHECK_EQ(previous(next, changed), 0u);
+  changed = tail;
+  ++changed.depth;
+  CHECK_EQ(previous(next, changed), 0u);
+  changed = tail;
+  changed.flags = 0;
+  CHECK_EQ(previous(next, changed), 0u);
+
+  ScopeCalls selected;
+  CHECK_EQ(selected.PreviousUs(next, 1, tail), 0u); // the selection starts in the middle of a call
 }
 
 TEST(DiffFindsRegression)

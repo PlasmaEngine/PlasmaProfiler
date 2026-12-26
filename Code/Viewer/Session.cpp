@@ -1,5 +1,6 @@
 #include <Viewer/LiveClient.h>
 #include <Viewer/Session.h>
+#include <pprf/ScopeCalls.h>
 
 #include <algorithm>
 #include <charconv>
@@ -131,7 +132,7 @@ namespace ppv
       while (top > 0 && packet.scopes[stack[top - 1]].depth >= s.depth)
         --top;
 
-      const std::int32_t parent = top > 0 ? stack[top - 1] : -1;
+      const std::int32_t parent = top > 0 && packet.scopes[stack[top - 1]].depth + 1 == s.depth ? stack[top - 1] : -1;
       if (out_parents != nullptr)
         (*out_parents)[i] = parent;
       if (parent >= 0)
@@ -497,6 +498,7 @@ namespace ppv
     std::vector<std::uint32_t> selfUs;
     std::vector<std::int32_t> parents;
     std::vector<std::uint32_t> nodeOf;
+    pprf::ScopeCalls calls;
 
     std::size_t timedFrames = 0;
     std::size_t gpuFrames = 0;
@@ -563,10 +565,12 @@ namespace ppv
             rowRef = static_cast<std::uint32_t>(out.rows.size());
           }
           ScopeRow& row = out.rows[rowRef - 1];
-          ++row.calls;
+          const std::uint64_t previousUs = calls.PreviousUs(f.frame, p.threadId, s);
+          if (previousUs == 0)
+            ++row.calls;
           row.totalMs += ms;
           row.selfMs += selfMs;
-          row.maxMs = std::max(row.maxMs, ms);
+          row.maxMs = std::max(row.maxMs, previousUs / 1000.0 + ms);
           if (rowSeenSlot[rowRef - 1] != slot + 1)
           {
             rowSeenSlot[rowRef - 1] = slot + 1;
@@ -593,7 +597,8 @@ namespace ppv
             out.tree[parentNode].children.push_back(node);
           }
           TreeNode& tree = out.tree[node];
-          ++tree.calls;
+          if (previousUs == 0)
+            ++tree.calls;
           tree.totalMs += ms;
           tree.selfMs += selfMs;
           nodeOf[i] = node;
@@ -601,7 +606,8 @@ namespace ppv
           if (parents[i] < 0)
           {
             out.tree[tn].totalMs += ms;
-            ++out.tree[tn].calls;
+            if (previousUs == 0)
+              ++out.tree[tn].calls;
           }
 
           if (isMain && s.depth == ledgerDepth)

@@ -4,9 +4,9 @@
  * How it works:
  * - Every thread records finished scopes (name, begin, end, depth) into its own buffer, guarded by a per-thread lock
  *   that only plp_frame() contends for.
- * - plp_frame() closes the current frame and encodes the frame before it. The one-frame delay lets scopes that began
- *   in a frame and end early in the next one arrive before their frame is sent. Scopes that end later still are sent
- *   with the frame in which they end, flagged Straddle and clipped to that frame's begin.
+ * - plp_frame() closes the current frame and encodes the frame before it. Completed scopes are intersected with
+ *   each unsent frame. A continuation starts at zero and carries Straddle. The calling thread also knows its own
+ *   open scopes. Other threads publish completed records only, so already sent frames are never reconstructed.
  * - Encoded packets are appended to the capture file and to the outbox of the connected viewer. A server thread
  *   accepts one viewer at a time, sends the outbox and reads control packets.
  * - The viewer's subscription (stopped or not, detail level, thread mask) only changes what it is sent. When it asks
@@ -316,6 +316,7 @@ typedef struct plp_record
 {
   uint32_t name_id;
   uint8_t depth;
+  uint8_t straddle;
   uint64_t begin_us;
   uint64_t end_us;
 } plp_record;
@@ -336,6 +337,7 @@ typedef struct plp_thread
   plp_record* records;
   size_t record_count;
   size_t record_capacity;
+  uint64_t session_begin_us; /* ignore scopes still open across a session restart */
 
   plp_open_scope stack[PLP_MAX_DEPTH];
   uint32_t depth;     /* may exceed PLP_MAX_DEPTH; deeper scopes are counted and ignored */
@@ -1102,35 +1104,60 @@ static uint32_t plp_clamp32(uint64_t v)
   return v > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)v;
 }
 
-/* Moves the records of 't' that begin before 'end_us' into 'out' and keeps the rest. Returns the count moved. */
+/* An outer scope can still belong to the session that just ended. Only inspect the calling thread's own stack. */
+static uint8_t plp_session_depth(const plp_thread* t, size_t depth)
+{
+  size_t skipped = 0;
+  while (skipped < depth && t->stack[skipped].begin_us < t->session_begin_us)
+    ++skipped;
+  return (uint8_t)(depth - skipped);
+}
+
+/* Keep the original interval for a later frame. Never read a worker's open stack from the frame thread. */
 static size_t plp_take_records(plp_thread* t, uint64_t end_us, plp_record** out, size_t* out_capacity)
 {
+  const size_t open = t == t_thread ? (t->depth < PLP_MAX_DEPTH ? t->depth : PLP_MAX_DEPTH) : 0;
   size_t taken = 0;
   size_t kept = 0;
   size_t i;
 
   plp_lock_acquire(&t->lock);
 
-  if (*out_capacity < t->record_count)
+  if (*out_capacity < t->record_count + open)
   {
-    plp_record* grown = (plp_record*)realloc(*out, t->record_count * sizeof(plp_record));
+    plp_record* grown = (plp_record*)realloc(*out, (t->record_count + open) * sizeof(plp_record));
     if (!grown)
     {
       plp_lock_release(&t->lock);
       return 0;
     }
     *out = grown;
-    *out_capacity = t->record_count;
+    *out_capacity = t->record_count + open;
   }
 
   for (i = 0; i < t->record_count; ++i)
   {
-    if (t->records[i].begin_us < end_us)
-      (*out)[taken++] = t->records[i];
-    else
-      t->records[kept++] = t->records[i];
+    const plp_record record = t->records[i];
+    if (record.begin_us < end_us)
+      (*out)[taken++] = record;
+    if (record.begin_us >= end_us || record.end_us > end_us)
+      t->records[kept++] = record;
   }
   t->record_count = kept;
+
+  for (i = 0; i < open; ++i)
+  {
+    const plp_open_scope* scope = &t->stack[i];
+    if (scope->begin_us >= t->session_begin_us && scope->begin_us < end_us)
+    {
+      plp_record* segment = &(*out)[taken++];
+      segment->name_id = scope->name_id;
+      segment->depth = plp_session_depth(t, i);
+      segment->straddle = 0;
+      segment->begin_us = scope->begin_us;
+      segment->end_us = end_us;
+    }
+  }
 
   plp_lock_release(&t->lock);
   return taken;
@@ -1181,19 +1208,16 @@ static size_t plp_encode_scopes(plp_buffer* b, const plp_frame_info* frame, cons
   for (i = 0; i < count; ++i)
   {
     const plp_record* r = &records[i];
-    const int straddle = r->begin_us < frame->begin_us;
-    const uint64_t begin = straddle ? frame->begin_us : r->begin_us;
-
     if (r->depth >= max_depth)
       continue;
 
     plp_var(b, r->name_id);
-    plp_var(b, plp_clamp32(begin - frame->begin_us));
-    plp_var(b, plp_clamp32(r->end_us > begin ? r->end_us - begin : 0));
+    plp_var(b, plp_clamp32(r->begin_us - frame->begin_us));
+    plp_var(b, plp_clamp32(r->end_us - r->begin_us));
     plp_u8(b, r->depth);
-    plp_u8(b, straddle ? PPRF_SCOPE_STRADDLE : 0);
+    plp_u8(b, r->straddle ? PPRF_SCOPE_STRADDLE : 0);
 
-    if (straddle)
+    if (r->straddle)
       *frame_flags |= PPRF_FRAME_STRADDLE;
   }
   plp_end_packet(b, p);
@@ -1320,7 +1344,7 @@ static void plp_self_times(const plp_record* records, size_t count, plp_name_tim
 
     while (top > 0 && records[stack[top - 1]].depth >= records[i].depth)
       --top;
-    if (top > 0)
+    if (top > 0 && records[stack[top - 1]].depth + 1 == records[i].depth)
     {
       plp_name_time* parent = &out[stack[top - 1]];
       parent->self_us = parent->self_us > out[i].self_us ? parent->self_us - out[i].self_us : 0;
@@ -1856,8 +1880,18 @@ static void plp_encode_frame(plp_buffer* b, const plp_frame_info* frame, plp_buf
 
     for (i = 0; i < count; ++i)
     {
-      if (records[i].end_us - records[i].begin_us >= g.config.min_scope_us)
-        records[kept++] = records[i];
+      plp_record r = records[i];
+      /* Apply the threshold to the original span. The file, live timeline and hitch math share the same slice. */
+      if (r.end_us < r.begin_us || r.end_us - r.begin_us < g.config.min_scope_us)
+        continue;
+      r.straddle = r.begin_us < frame->begin_us;
+      if (r.straddle && r.end_us <= frame->begin_us)
+        continue;
+      if (r.straddle)
+        r.begin_us = frame->begin_us;
+      if (r.end_us > frame->end_us)
+        r.end_us = frame->end_us;
+      records[kept++] = r;
     }
     count = kept;
 
@@ -2450,6 +2484,9 @@ int plp_init(const plp_config* config)
     }
   }
 
+  g.main_frames = 0;
+  if (g.usual)
+    memset(g.usual, 0, g.usual_capacity * sizeof(*g.usual));
   g.frame_index = 1;
   g.frame_begin_us = plp_now_us();
   g.has_pending = 0;
@@ -2476,6 +2513,7 @@ int plp_init(const plp_config* config)
     {
       plp_lock_acquire(&t->lock);
       t->record_count = 0;
+      t->session_begin_us = g.frame_begin_us;
       plp_lock_release(&t->lock);
     }
   }
@@ -2534,7 +2572,7 @@ void plp_shutdown(void)
     return;
   }
 
-  /* the pending frame and the current one; scopes still open are dropped */
+  /* the pending frame and the current one, including the caller's own open scopes up to shutdown */
   if (g.has_pending)
   {
     plp_flush_locked(&g.pending, 0, 0, 0);
@@ -2672,9 +2710,15 @@ void plp_scope_end(void)
   record.name_id = t->stack[t->depth].name_id;
   record.begin_us = t->stack[t->depth].begin_us;
   record.end_us = plp_now_us();
-  record.depth = (uint8_t)t->depth;
+  record.straddle = 0;
 
   plp_lock_acquire(&t->lock);
+  if (record.begin_us < t->session_begin_us)
+  {
+    plp_lock_release(&t->lock);
+    return;
+  }
+  record.depth = plp_session_depth(t, t->depth);
 
   if (t->record_count == t->record_capacity)
   {

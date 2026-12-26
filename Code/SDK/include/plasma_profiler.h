@@ -109,7 +109,9 @@ uint32_t plp_string(const char* text);
 /* Names the calling thread. */
 void plp_set_thread_name(const char* name, plp_thread_kind kind);
 
-/* Opens and closes a scope on the calling thread. Scopes nest; ends must match begins on the same thread. */
+/* Opens and closes a scope on the calling thread. Scopes nest; ends must match begins on the same thread.
+   Frame-local segments that began earlier carry Straddle. The frame thread can report its open scopes. Worker
+   scopes become visible on completion, in frames still pending at that point. */
 void plp_scope_begin(uint32_t name_id);
 void plp_scope_end(void);
 
@@ -298,7 +300,7 @@ typedef struct plp_stats
 {
   uint64_t frames_sent;     /* frames encoded since plp_init */
   uint64_t frames_dropped;  /* frames a slow viewer did not receive (they are still in the capture file) */
-  uint64_t scopes_sent;
+  uint64_t scopes_sent;     /* encoded frame-local scope segments */
   uint64_t scopes_overflow; /* scopes deeper than 255 levels, which are ignored */
   uint64_t bytes_written;   /* bytes written to the capture file */
   uint64_t bytes_sent;      /* bytes sent to live viewers */
