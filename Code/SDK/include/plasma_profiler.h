@@ -201,7 +201,9 @@ uint64_t plp_frame_index(void);
    For engines with their own GPU timer: report each pass with its GPU timestamps; the SDK converts them to CPU time with
    the latest calibration point and sends them with the frame they belong to. GPU results arrive a few frames late; the
    frame is sent first, flagged as waiting for GPU timing, and again once its passes are in, with its GPU time: how long
-   at least one queue was busy with its passes (async compute that overlaps graphics counts once). */
+   at least one queue was busy with its passes. Overlap counts once even across separate batches. While the frame
+   is retained, repeated pass names use consecutive occurrence numbers in packet order. A batch that exceeds the
+   per-frame limit (65536 passes) or the shared history budget is dropped and the frame is marked Truncated. */
 
 typedef enum plp_gpu_queue
 {

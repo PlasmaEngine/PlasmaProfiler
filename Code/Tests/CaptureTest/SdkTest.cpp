@@ -930,6 +930,125 @@ TEST(SdkGpuPassesFromOwnTimer)
   std::filesystem::remove(path);
 }
 
+TEST(SdkGpuBusyTimeAcrossBatches)
+{
+  const auto path = TempCapture("plasma_profiler_gpu_batches.plprof");
+  const std::string file = path.string();
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.capture_path = file.c_str();
+
+  for (int order = 0; order < 3; ++order)
+  {
+    CHECK_EQ(plp_init(&config), 0);
+    const std::uint64_t target = plp_frame_index();
+    plp_gpu_calibrate(plp_time_us(), 0, 1000000);
+    PLP_FRAME();
+    PLP_FRAME(); // the target has already been sent
+    plp_gpu_frame(target);
+
+    auto graphics = [] { plp_gpu_pass(PLP_GPU_GRAPHICS, "Repeated", 100, 1100, 0); };
+    auto compute = [] { plp_gpu_pass(PLP_GPU_COMPUTE, "Repeated", 600, 1600, 0); };
+    if (order == 2)
+      compute();
+    else
+      graphics();
+    if (order != 0)
+      PLP_FRAME();
+    if (order == 2)
+      graphics();
+    else
+      compute();
+    PLP_FRAME();
+
+    // Nested and duplicate intervals add no busy time. Views and unavailable timestamps do not contribute.
+    plp_gpu_pass(PLP_GPU_COPY, "Nested", 700, 800, 0);
+    plp_gpu_pass(PLP_GPU_GRAPHICS, "Repeated", 100, 1100, 0);
+    plp_gpu_pass(PLP_GPU_GRAPHICS, "View", 0, 4000, PLP_GPU_PASS_VIEW);
+    plp_gpu_pass(PLP_GPU_GRAPHICS, "Unknown", 0, 4000, PLP_GPU_PASS_NO_TIMING);
+    plp_gpu_pass(PLP_GPU_GRAPHICS, "Zero", 2300, 2300, 0);
+    PLP_FRAME();
+
+    // Reuse the same slot. Late results for the evicted frame must be dropped.
+    while (plp_frame_index() < target + 258)
+      PLP_FRAME();
+    plp_gpu_frame(target);
+    plp_gpu_pass(PLP_GPU_GRAPHICS, "Too late", 0, 5000, 0);
+    plp_gpu_frame(target + 256);
+    plp_gpu_pass(PLP_GPU_COPY, "Repeated", 50, 100, 0);
+    plp_gpu_pass(PLP_GPU_COPY, "Gap", 200, 230, 0);
+    plp_shutdown();
+
+    plp_stats stats;
+    plp_get_stats(&stats);
+    CHECK_EQ(stats.gpu_passes_dropped, 1u);
+    CHECK_EQ(stats.gpu_passes_sent, 9u);
+    const auto capture = Capture::Load(path);
+    CHECK(capture.has_value());
+    if (!capture)
+      return;
+
+    const auto* first = capture->FindFrame(target);
+    const auto* reused = capture->FindFrame(target + 256);
+    CHECK(first && reused);
+    if (!first || !reused)
+      return;
+    CHECK_EQ(first->frame.gpuUs, 1500u);
+    CHECK_EQ(reused->frame.gpuUs, 80u);
+    CHECK((first->frame.flags & (FrameFlags::GpuPending | FrameFlags::Truncated)) == 0);
+    unsigned occurrences = 0;
+    for (const auto& packet : first->gpu)
+      for (const auto& pass : packet.passes)
+        if (capture->GetString(pass.nameId) == "Repeated")
+        {
+          CHECK_EQ(pass.occurrence, occurrences);
+          ++occurrences;
+        }
+    CHECK_EQ(occurrences, 3u);
+    const auto* pass = FindPass(*capture, *reused, "Repeated");
+    CHECK(pass && pass->occurrence == 0);
+  }
+  std::filesystem::remove(path);
+}
+
+TEST(SdkGpuOccurrenceLimit)
+{
+  const auto path = TempCapture("plasma_profiler_gpu_limit.plprof");
+  const std::string file = path.string();
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.capture_path = file.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  const auto name = plp_string("Repeated pass");
+  plp_gpu_calibrate(plp_time_us(), 0, 1000000);
+  plp_gpu_frame(plp_frame_index());
+  PLP_FRAME();
+  PLP_FRAME();
+  for (int i = 0; i < 65536; ++i)
+    plp_gpu_pass_id(PLP_GPU_GRAPHICS, name, 1, 10, 0);
+  PLP_FRAME();
+  plp_gpu_pass_id(PLP_GPU_GRAPHICS, name, 1, 100, 0);
+  plp_shutdown();
+
+  plp_stats stats;
+  plp_get_stats(&stats);
+  CHECK_EQ(stats.gpu_passes_dropped, 1u);
+  CHECK_EQ(stats.gpu_passes_sent, 65536u);
+  const auto capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (capture)
+  {
+    const auto* f = capture->FindFrame(1);
+    CHECK(f && f->frame.gpuUs == 9 && (f->frame.flags & FrameFlags::Truncated));
+    if (f && !f->gpu.empty() && !f->gpu[0].passes.empty())
+      CHECK_EQ(f->gpu[0].passes.back().occurrence, 65535u);
+  }
+  std::filesystem::remove(path);
+}
+
 // Memory categories form a tree whose parents include their children; allocator hooks count allocations. One Memory
 // packet goes out per frame.
 TEST(SdkMemoryCategories)
@@ -1143,11 +1262,20 @@ TEST(SdkDetailGatesGpuAndMemory)
     SendControl(s, control);
 
     phase.first = plp_frame_index();
+    std::uint64_t lateStart = 0;
     for (int i = 0; i < 10; ++i)
     {
       PLP_FRAME();
       const std::uint64_t now = plp_time_us();
       plp_gpu_pass(PLP_GPU_GRAPHICS, "Gated pass", Ticks(now), Ticks(now + 20), 0);
+      if (i == 2)
+        lateStart = now;
+      if (i == 5)
+      {
+        plp_gpu_frame(phase.first + 3);
+        plp_gpu_pass(PLP_GPU_COMPUTE, "Gated pass", Ticks(lateStart + 10), Ticks(lateStart + 30), 0);
+        plp_gpu_frame(0);
+      }
       plp_memory_alloc(pool, 64);
       Spin(std::chrono::microseconds(100));
     }
@@ -1176,6 +1304,11 @@ TEST(SdkDetailGatesGpuAndMemory)
   // a change of detail applies from the next frame sent: leave two frames of margin at each end of a phase
   for (const Phase& phase : phases)
   {
+    // Summary omits the pass list but still needs the same corrected frame total.
+    const auto* corrected = live.FindFrame(phase.first + 3);
+    CHECK(corrected && corrected->frame.gpuUs == 30u);
+    CHECK(corrected && corrected->gpu.size() == (phase.detail == Detail::Summary ? 0u : 2u));
+
     std::size_t frames = 0, withGpu = 0, withMemory = 0;
     for (std::uint64_t index = phase.first + 2; index + 2 <= phase.last; ++index)
     {
@@ -1205,6 +1338,11 @@ TEST(SdkDetailGatesGpuAndMemory)
     CHECK_EQ(file->GetMemory().size(), file->GetFrames().size());
     CHECK(!file->GetMemory().empty() && !file->GetMemory().back().detail.groups.empty() &&
       file->GetMemory().back().detail.groups.front().name == "Game/Live");
+    for (const Phase& phase : phases)
+    {
+      const auto* corrected = file->FindFrame(phase.first + 3);
+      CHECK(corrected && corrected->frame.gpuUs == 30u && corrected->gpu.size() == 2);
+    }
     memory::Index recorded(file->GetMemory());
     for (const auto& sample : live.GetMemory())
     {
