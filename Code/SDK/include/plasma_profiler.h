@@ -239,12 +239,19 @@ void plp_gpu_pass_counts(uint32_t draws, uint32_t dispatches, uint32_t barriers)
    Deep detail levels. Categories form a tree; a category's bytes include its children's. */
 
 #define PLP_MAX_MEMORY_CATEGORIES 256
+#define PLP_HAS_MEMORY_SAMPLE_LIFETIMES 1
 
-/* Returns the id of a CPU memory category for the allocator hooks below, creating it under 'parent' (NULL for a top
-   level category; a parent that does not exist yet is created at the top level). 0 when there are too many. */
+/* Returns a stable category id. Names are local to a parent. A NULL parent selects the root level.
+   A named parent resolves to the top-level category or a unique nested category. An unknown parent is
+   created at the top level. Returns 0 for an ambiguous parent or a full table. */
 uint32_t plp_memory_category(const char* name, const char* parent);
 
-/* Sets the bytes a category holds, for engines that keep their own totals. Creates a top level category when needed. */
+/* Choose the exact parent when two branches share a name. 0 selects the root level. */
+uint32_t plp_memory_category_under(const char* name, uint32_t parent_category);
+
+/* Sets a sampled total. Creates a top-level category when needed. Sampled totals, plp_memory_stats and GPU
+   inventories expire after the last frame at shutdown. Category handles and hook-based allocations survive.
+   Use either sampled totals or allocation hooks for an individual category. */
 void plp_memory(const char* category, uint64_t bytes);
 
 /* Allocator hooks: call them from an allocator with a category id from plp_memory_category. Cheap and thread safe;
@@ -257,6 +264,10 @@ void plp_memory_free(uint32_t category, uint64_t bytes);
    and free counts since it was created. Call it once per frame per category instead of the allocator hooks; subtree
    sums work as with the hooks. */
 void plp_memory_stats(uint32_t category, uint64_t bytes, uint64_t peak_bytes, uint64_t allocs, uint64_t frees);
+
+/* Stop publishing an externally sampled category until its next update. Its own bytes, peak and counts are
+   cleared. A parent of visible children remains in the tree. Hook-owned categories are left untouched. */
+void plp_memory_unpublish(uint32_t category);
 
 /* Sets the bytes of a GPU memory category, e.g. "Textures" or "Render targets". */
 void plp_gpu_memory(const char* category, uint64_t bytes);
