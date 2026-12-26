@@ -64,6 +64,8 @@ while (running)
 plp_shutdown();
 ```
 
+To preserve an existing capture, pass a temporary sibling path to `plp_init`. Replace the destination only if both `plp_init` and `plp_shutdown_checked()` return zero. Use the checked call in place of `plp_shutdown()` to detect write, flush and close errors.
+
 In C, use `PLP_SCOPE_BEGIN("Name")` / `PLP_SCOPE_END()`. Define `PLP_ENABLED=0` to compile all macros away.
 
 ### GPU passes

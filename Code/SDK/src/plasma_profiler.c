@@ -525,6 +525,7 @@ static struct
   uint32_t main_frames; /* frames that had main thread scopes */
 
   FILE* file;
+  int file_error; /* latched until the next session, independent of live delivery */
 
   plp_stats stats;
 } g = {.lock = PLP_LOCK_INIT};
@@ -1839,11 +1840,13 @@ static void plp_encode_frame(plp_buffer* b, const plp_frame_info* frame, plp_buf
 
 static void plp_write_file(const uint8_t* bytes, size_t count)
 {
-  if (!g.file || count == 0)
+  if (!g.file || g.file_error || count == 0)
     return;
 
   if (fwrite(bytes, 1, count, g.file) == count)
     g.stats.bytes_written += count;
+  else
+    g.file_error = 1;
 }
 
 /* Always admit core frames first. Keep at least half the outbox free when
@@ -2362,6 +2365,7 @@ int plp_init(const plp_config* config)
   g.config.capture_path = NULL;
   g.discard_threshold_ms = (float)config->min_scope_us / 1000.0f;
   memset(&g.stats, 0, sizeof(g.stats));
+  g.file_error = 0;
 
   if (config->capture_path)
   {
@@ -2443,6 +2447,12 @@ int plp_init(const plp_config* config)
 
 void plp_shutdown(void)
 {
+  (void)plp_shutdown_checked();
+}
+
+int plp_shutdown_checked(void)
+{
+  int result;
   /* the last frame ends now: joining the server thread below takes tens of milliseconds and is not frame time */
   const uint64_t end_us = plp_now_us();
   plp_frame_info last;
@@ -2454,7 +2464,7 @@ void plp_shutdown(void)
   if (!g.running)
   {
     plp_lock_release(&g.lock);
-    return;
+    return -1;
   }
 
   /* the pending frame and the current one; scopes still open are dropped */
@@ -2486,14 +2496,20 @@ void plp_shutdown(void)
     plp_write_file(goodbye.data, goodbye.size);
     free(goodbye.data);
 
-    fclose(g.file);
+    /* Buffered output can fail long after fwrite accepted the last packet. Always close the stream. */
+    if (fflush(g.file) != 0 || ferror(g.file))
+      g.file_error = 1;
+    if (fclose(g.file) != 0)
+      g.file_error = 1;
     g.file = NULL;
   }
 
   g.running = 0;
   g.counter_count = 0;
+  result = g.file_error ? -1 : 0;
 
   plp_lock_release(&g.lock);
+  return result;
 }
 
 void plp_frame(void)

@@ -75,6 +75,34 @@ namespace
   }
 } // namespace
 
+TEST(SdkCheckedShutdown)
+{
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+
+#if defined(__linux__)
+  // The kernel accepts the open and rejects writes. Test both buffered shutdown and an earlier failed write.
+  if (std::filesystem::exists("/dev/full"))
+  {
+    config.capture_path = "/dev/full";
+    for (int count : {0, 128})
+    {
+      CHECK_EQ(plp_init(&config), 0);
+      for (int frame = 0; frame < count; ++frame)
+        PLP_FRAME();
+      CHECK_EQ(plp_shutdown_checked(), -1);
+    }
+  }
+#endif
+
+  // A failed file must not poison another session.
+  config.capture_path = nullptr;
+  CHECK_EQ(plp_init(&config), 0);
+  CHECK_EQ(plp_shutdown_checked(), 0);
+  CHECK_EQ(plp_shutdown_checked(), -1);
+}
+
 TEST(SdkWritesCaptureFile)
 {
   const std::filesystem::path path = TempCapture("plasma_profiler_sdk_test.plprof");
@@ -110,7 +138,7 @@ TEST(SdkWritesCaptureFile)
 
   plp_stats stats;
   plp_get_stats(&stats);
-  plp_shutdown();
+  CHECK_EQ(plp_shutdown_checked(), 0);
 
   CHECK(stats.scopes_sent > 0);
   CHECK_EQ(stats.scopes_overflow, 0u);
