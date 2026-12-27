@@ -97,7 +97,11 @@ int plp_init(const plp_config* config);
 
 #define PLP_FRAME_DETAIL_DEPTH 4
 
-/* Writes the last frame, closes the capture file and the server. */
+/* Writes the last frame, closes the capture file and the server.
+   Use the checked form when publishing a recording. It returns 0 on success, -1 if no session was active or
+   any capture file write, flush or close failed. A failed file does not stop live delivery. */
+#define PLP_CHECKED_SHUTDOWN 1
+int plp_shutdown_checked(void);
 void plp_shutdown(void);
 
 /* Marks the start of a new frame. Call once per frame from one thread, usually the main thread. */
