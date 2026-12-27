@@ -1370,6 +1370,118 @@ TEST(SdkMemoryCategories)
   std::filesystem::remove(path);
 }
 
+TEST(SdkSampledMemoryLifetime)
+{
+  const auto path = TempCapture("plasma_profiler_sampled_memory.plprof");
+  const auto pathString = path.string();
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  const auto world = plp_memory_category("Sample world", nullptr);
+  const auto audio = plp_memory_category("Sample audio", nullptr);
+  const auto a = plp_memory_category("Scratch", "Sample world");
+  const auto b = plp_memory_category("Scratch", "Sample audio");
+  CHECK(a && b && a != b);
+  CHECK_EQ(plp_memory_category_under("Scratch", world), a);
+  CHECK_EQ(plp_memory_category_under("Scratch", audio), b);
+  CHECK_EQ(plp_memory_category_under("Invalid parent", UINT32_MAX), 0u);
+  CHECK_EQ(plp_memory_category("Ambiguous", "Scratch"), 0u);
+  const auto nested = plp_memory_category_under("Nested", b);
+  const auto hook = plp_memory_category_under("Persistent hook", world);
+  CHECK(nested && hook);
+  plp_memory_alloc(hook, 64);
+  plp_memory_stats(a, 4096, 8192, 5, 1);
+  plp_memory_stats(b, 0, 0, 0, 0);
+  plp_memory_stats(nested, 0, 0, 0, 0);
+  plp_memory("Sample total", 1234);
+  plp_gpu_memory("Sample GPU", 5678);
+  PLP_FRAME();
+  plp_memory_unpublish(a);
+  plp_memory_unpublish(hook); // a hook remains live even if a producer attempts to withdraw it
+  plp_memory_stats(nested, 1024, 1024, 2, 1);
+  PLP_FRAME();
+  plp_shutdown();
+
+  const auto find = [](const MemoryPacket& sample, std::uint32_t id) -> const AllocatorSample*
+  {
+    for (const auto& row : sample.allocators)
+      if (row.allocatorId == id) return &row;
+    return nullptr;
+  };
+
+  auto cap = Capture::Load(path);
+  CHECK(cap && cap->GetMemory().size() == 3);
+  if (!cap || cap->GetMemory().size() != 3)
+    return;
+  const auto& first = cap->GetMemory()[0];
+  const auto& last = cap->GetMemory().back();
+  CHECK(find(first, a) && find(first, a)->liveBytes == 4096 && find(first, a)->parentAllocatorId == world);
+  CHECK(find(first, world) && find(first, world)->liveBytes == 4160);
+  CHECK(!find(last, a));
+  CHECK(find(last, hook) && find(last, hook)->liveBytes == 64);
+  CHECK(find(last, world) && find(last, world)->liveBytes == 64);
+  CHECK(find(last, b) && find(last, b)->liveBytes == 1024 && find(last, b)->parentAllocatorId == audio);
+  CHECK(find(last, nested) && find(last, nested)->parentAllocatorId == b);
+  CHECK(find(last, audio) && find(last, audio)->liveBytes == 1024);
+  CHECK(memory::Heap(*cap, last).valid);
+  CHECK(last.gpu.size() == 1 && last.gpu.front().bytes == 5678);
+
+  CHECK_EQ(plp_init(&config), 0);
+  PLP_FRAME(); // no external observations yet
+  plp_memory_stats(a, 128, 128, 1, 0);
+  plp_memory_free(hook, 64);
+  PLP_FRAME();
+  plp_shutdown();
+  auto next = Capture::Load(path);
+  CHECK(next && next->GetMemory().size() == 3);
+  if (!next || next->GetMemory().size() != 3)
+    return;
+  const auto& held = next->GetMemory().front();
+  CHECK(!find(held, a) && !find(held, b) && !find(held, audio) && !find(held, nested));
+  CHECK(held.gpu.empty());
+  for (const auto& row : held.allocators)
+    CHECK(next->GetString(row.nameId) != "Sample total");
+  CHECK(find(held, world) && find(held, world)->liveBytes == 64);
+  CHECK(find(held, hook) && find(held, hook)->liveAllocations == 1);
+  const auto& fresh = next->GetMemory().back();
+  CHECK(find(fresh, hook) && find(fresh, hook)->liveBytes == 0 && find(fresh, hook)->frees == 1);
+  CHECK(find(fresh, a) && find(fresh, a)->liveBytes == 128 && find(fresh, a)->peakBytes == 128);
+  CHECK(find(fresh, world) && find(fresh, world)->liveBytes == 128);
+  std::filesystem::remove(path);
+}
+
+TEST(SdkSampledMemorySubtreePeak)
+{
+  const auto path = TempCapture("plasma_profiler_sampled_peak.plprof");
+  const auto pathString = path.string();
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.capture_path = pathString.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+  const auto parent = plp_memory_category("Pool owner", nullptr);
+  const auto a = plp_memory_category_under("Pool A", parent);
+  const auto b = plp_memory_category_under("Pool B", parent);
+  plp_memory_stats(a, 0, 0, 0, 0);
+  plp_memory_stats(b, 100, 0, 1, 0);
+  PLP_FRAME();
+  plp_memory_stats(a, 100, 0, 1, 0);
+  plp_memory_stats(b, 0, 0, 1, 1);
+  PLP_FRAME();
+  plp_shutdown();
+  auto capture = Capture::Load(path);
+  CHECK(capture && capture->GetMemory().size() == 3);
+  if (!capture || capture->GetMemory().empty())
+    return;
+  const auto& rows = capture->GetMemory().back().allocators;
+  auto owner = std::find_if(rows.begin(), rows.end(), [&](const auto& row){ return row.allocatorId == parent; });
+  CHECK(owner != rows.end() && owner->peakBytes == 100 && owner->liveBytes == 100);
+  std::filesystem::remove(path);
+}
+
 // A frame longer than twice the budget is sent as a hitch, flagged and named by its culprit; the CLI digest lists the
 // same frames the viewer flags.
 TEST(SdkSendsHitches)

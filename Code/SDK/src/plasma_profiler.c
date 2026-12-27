@@ -358,8 +358,17 @@ typedef struct plp_counter_value
 
 /* ---- memory ---- */
 
+enum plp_category_source
+{
+  PLP_CATEGORY_REGISTERED, /* visible before the first sample */
+  PLP_CATEGORY_HOOK,       /* allocations can outlive a recording */
+  PLP_CATEGORY_SAMPLE,     /* producer reports totals */
+  PLP_CATEGORY_INACTIVE    /* hidden unless a child is visible */
+};
+
 typedef struct plp_memory_category_state
 {
+  enum plp_category_source source;
   uint32_t name_id;
   uint32_t parent;          /* category index + 1, 0 = top level */
   int64_t own_bytes;        /* bytes of this category itself, children excluded */
@@ -383,6 +392,7 @@ static struct
   plp_lock lock;
   uint32_t count;
   plp_memory_category_state categories[PLP_MAX_MEMORY_CATEGORIES];
+  int publish_empty; /* invalidate a viewer holding the last nonempty observation */
   uint32_t gpu_count;
   plp_memory_value gpu[PLP_MAX_MEMORY_CATEGORIES];
 } mem = {.lock = PLP_LOCK_INIT};
@@ -415,6 +425,7 @@ typedef struct plp_memory_snapshot
   uint32_t count;
   struct
   {
+    uint32_t id;
     uint32_t name_id;
     uint32_t parent_name_id;
     uint32_t parent;
@@ -1440,12 +1451,49 @@ static void plp_encode_hitch(plp_buffer* b, uint64_t frame_index, float frame_ms
 
 /* ---- memory (g.lock held) ---- */
 
+/* External values for different siblings arrive one at a time. Observe their subtree peaks at the frame
+   boundary so a transfer between siblings does not temporarily double the recorded peak. mem.lock held. */
+static int plp_set_sample_locked(uint32_t category, uint64_t bytes)
+{
+  plp_memory_category_state* c = &mem.categories[category - 1];
+  int64_t delta;
+  uint32_t parent;
+  if (c->source == PLP_CATEGORY_HOOK || bytes > INT64_MAX)
+    return 0;
+  delta = (int64_t)bytes - c->own_bytes;
+  if (delta > 0)
+  {
+    for (parent = category; parent; parent = mem.categories[parent - 1].parent)
+      if (mem.categories[parent - 1].bytes > INT64_MAX - delta)
+        return 0;
+  }
+
+  c->source = PLP_CATEGORY_SAMPLE;
+  c->own_bytes = (int64_t)bytes;
+  for (parent = category; parent; parent = mem.categories[parent - 1].parent)
+    mem.categories[parent - 1].bytes += delta;
+  return 1;
+}
+
+static void plp_unpublish_locked(uint32_t category)
+{
+  plp_memory_category_state* c = &mem.categories[category - 1];
+  if (c->source == PLP_CATEGORY_INACTIVE || !plp_set_sample_locked(category, 0))
+    return;
+  c->source = PLP_CATEGORY_INACTIVE;
+  c->allocs = c->frees = 0;
+  c->own_allocations = 0;
+  c->peak_bytes = 0;
+}
+
 /* Copies the category table into 'out', with each category's bytes including its children's. */
-static const plp_memory_snapshot* plp_take_memory_snapshot(plp_memory_snapshot* out, uint64_t time_us)
+static const plp_memory_snapshot* plp_take_memory_snapshot(plp_memory_snapshot* out, uint64_t time_us, int closing)
 {
   int64_t allocations[PLP_MAX_MEMORY_CATEGORIES];
   uint64_t allocs[PLP_MAX_MEMORY_CATEGORIES];
   uint64_t frees[PLP_MAX_MEMORY_CATEGORIES];
+  unsigned char visible[PLP_MAX_MEMORY_CATEGORIES];
+  int publish;
   uint32_t i;
 
   plp_lock_acquire(&mem.lock);
@@ -1458,6 +1506,7 @@ static const plp_memory_snapshot* plp_take_memory_snapshot(plp_memory_snapshot* 
 
   for (i = 0; i < mem.count; ++i)
   {
+    visible[i] = mem.categories[i].source != PLP_CATEGORY_INACTIVE;
     allocations[i] = mem.categories[i].own_allocations;
     allocs[i] = mem.categories[i].allocs;
     frees[i] = mem.categories[i].frees;
@@ -1469,6 +1518,7 @@ static const plp_memory_snapshot* plp_take_memory_snapshot(plp_memory_snapshot* 
     const uint32_t parent = mem.categories[i].parent;
     if (parent != 0)
     {
+      visible[parent - 1] |= visible[i];
       allocations[parent - 1] += allocations[i];
       allocs[parent - 1] += allocs[i];
       frees[parent - 1] += frees[i];
@@ -1476,19 +1526,25 @@ static const plp_memory_snapshot* plp_take_memory_snapshot(plp_memory_snapshot* 
   }
 
   out->time_us = time_us;
-  out->count = mem.count;
+  out->count = 0;
   for (i = 0; i < mem.count; ++i)
   {
-    const plp_memory_category_state* c = &mem.categories[i];
-
-    out->allocators[i].name_id = c->name_id;
-    out->allocators[i].parent = c->parent;
-    out->allocators[i].parent_name_id = c->parent ? mem.categories[c->parent - 1].name_id : 0;
-    out->allocators[i].live_bytes = c->bytes > 0 ? (uint64_t)c->bytes : 0;
-    out->allocators[i].peak_bytes = c->peak_bytes > 0 ? (uint64_t)c->peak_bytes : 0;
-    out->allocators[i].allocs = allocs[i];
-    out->allocators[i].frees = frees[i];
-    out->allocators[i].live_allocations = allocations[i] > 0 ? (uint64_t)allocations[i] : 0;
+    plp_memory_category_state* c = &mem.categories[i];
+    uint32_t slot;
+    if (!visible[i])
+      continue;
+    if (c->bytes > c->peak_bytes)
+      c->peak_bytes = c->bytes;
+    slot = out->count++;
+    out->allocators[slot].id = i + 1;
+    out->allocators[slot].name_id = c->name_id;
+    out->allocators[slot].parent = c->parent;
+    out->allocators[slot].parent_name_id = c->parent ? mem.categories[c->parent - 1].name_id : 0;
+    out->allocators[slot].live_bytes = c->bytes > 0 ? (uint64_t)c->bytes : 0;
+    out->allocators[slot].peak_bytes = c->peak_bytes > 0 ? (uint64_t)c->peak_bytes : 0;
+    out->allocators[slot].allocs = allocs[i];
+    out->allocators[slot].frees = frees[i];
+    out->allocators[slot].live_allocations = allocations[i] > 0 ? (uint64_t)allocations[i] : 0;
   }
 
   out->gpu_count = mem.gpu_count;
@@ -1497,8 +1553,20 @@ static const plp_memory_snapshot* plp_take_memory_snapshot(plp_memory_snapshot* 
   if (attribution.epoch)
     out->detail = attribution;
 
+  publish = out->count || out->gpu_count || mem.publish_empty;
+  mem.publish_empty = 0;
+  if (closing)
+  {
+    /* The last frame still owns the old values. Allocation hooks and their handles can span sessions,
+       whereas an engine must explicitly republish its external totals and GPU inventory. */
+    for (i = mem.count; i-- > 0;)
+      plp_unpublish_locked(i + 1);
+    mem.gpu_count = 0;
+    attribution.assets = 0;
+  }
+
   plp_lock_release(&mem.lock);
-  return out;
+  return publish ? out : NULL;
 }
 
 static void plp_encode_memory(plp_buffer* b, uint64_t frame_index, const plp_memory_snapshot* m)
@@ -1520,7 +1588,7 @@ static void plp_encode_memory(plp_buffer* b, uint64_t frame_index, const plp_mem
     plp_var(b, m->allocators[i].allocs);
     plp_var(b, m->allocators[i].frees);
     plp_var(b, m->allocators[i].live_allocations);
-    plp_var(b, i + 1);                    /* allocator id */
+    plp_var(b, m->allocators[i].id);     /* stable even when earlier samples are unavailable */
     plp_var(b, m->allocators[i].parent); /* parent allocator id */
   }
   plp_var(b, m->gpu_count);
@@ -2595,7 +2663,7 @@ int plp_shutdown_checked(void)
   last.end_us = end_us > last.begin_us ? end_us : last.begin_us;
   last.counters = g.counters;
   last.counter_count = g.counter_count;
-  last.memory = plp_take_memory_snapshot(&g.last_memory, last.end_us);
+  last.memory = plp_take_memory_snapshot(&g.last_memory, last.end_us, 1);
   g.gpu_settle_all = 1; /* the capture closes: results that have not arrived never will */
   plp_flush_locked(&last, 0, 0, 0);
 
@@ -2657,7 +2725,7 @@ void plp_frame(void)
   g.pending.end_us = now;
   g.pending.counters = g.counters;
   g.pending.counter_count = g.counter_count;
-  g.pending.memory = plp_take_memory_snapshot(&g.pending_memory, now);
+  g.pending.memory = plp_take_memory_snapshot(&g.pending_memory, now, 0);
   g.has_pending = 1;
 
   g.counters = NULL;
@@ -3103,6 +3171,7 @@ static int plp_track_change(int op, uint32_t category, uint64_t id, uint64_t byt
     row->acquired += bytes - old;
   }
   else row->released += old - bytes;
+  mem.categories[category - 1].source = PLP_CATEGORY_HOOK;
   plp_add_bytes_locked(category, (int64_t)bytes - (int64_t)old);
   row->bytes = row->bytes - old + bytes;
   item->bytes = bytes;
@@ -3200,7 +3269,7 @@ static uint32_t plp_find_category_locked(uint32_t name_id, uint32_t parent)
 
   for (i = 0; i < mem.count; ++i)
   {
-    if (mem.categories[i].name_id == name_id)
+    if (mem.categories[i].name_id == name_id && mem.categories[i].parent == parent)
       return i + 1;
   }
 
@@ -3211,6 +3280,38 @@ static uint32_t plp_find_category_locked(uint32_t name_id, uint32_t parent)
   mem.categories[mem.count].name_id = name_id;
   mem.categories[mem.count].parent = parent;
   return ++mem.count;
+}
+
+/* A named reference to a nested category remains valid when it is unambiguous. Prefer an explicit
+   root. Never pick an unrelated branch just because it was registered first. mem.lock held. */
+static uint32_t plp_named_category_locked(uint32_t name_id)
+{
+  uint32_t i, found = 0;
+  for (i = 0; i < mem.count; ++i)
+  {
+    if (mem.categories[i].name_id != name_id)
+      continue;
+    if (mem.categories[i].parent == 0)
+      return i + 1;
+    found = found ? UINT32_MAX : i + 1;
+  }
+  if (found == UINT32_MAX)
+    return 0;
+  return found ? found : plp_find_category_locked(name_id, 0);
+}
+
+uint32_t plp_memory_category_under(const char* name, uint32_t parent_category)
+{
+  uint32_t name_id, category = 0;
+  plp_lock_acquire(&g.lock);
+  name_id = plp_intern_locked(name);
+  plp_lock_release(&g.lock);
+
+  plp_lock_acquire(&mem.lock);
+  if (name_id && parent_category <= mem.count)
+    category = plp_find_category_locked(name_id, parent_category);
+  plp_lock_release(&mem.lock);
+  return category;
 }
 
 uint32_t plp_memory_category(const char* name, const char* parent)
@@ -3224,12 +3325,12 @@ uint32_t plp_memory_category(const char* name, const char* parent)
   parent_id = parent ? plp_intern_locked(parent) : 0;
   plp_lock_release(&g.lock);
 
-  if (name_id == 0)
+  if (name_id == 0 || (parent && parent_id == 0))
     return 0;
 
   plp_lock_acquire(&mem.lock);
   {
-    const uint32_t parent_index = parent_id ? plp_find_category_locked(parent_id, 0) : 0;
+    const uint32_t parent_index = parent_id ? plp_named_category_locked(parent_id) : 0;
     if (parent_id == 0 || parent_index != 0)
       category = plp_find_category_locked(name_id, parent_index);
   }
@@ -3250,9 +3351,9 @@ void plp_memory(const char* category, uint64_t bytes)
 
   plp_lock_acquire(&mem.lock);
   {
-    const uint32_t index = plp_find_category_locked(name_id, 0);
+    const uint32_t index = plp_named_category_locked(name_id);
     if (index != 0)
-      plp_add_bytes_locked(index, (int64_t)bytes - mem.categories[index - 1].own_bytes);
+      plp_set_sample_locked(index, bytes);
   }
   plp_lock_release(&mem.lock);
 }
@@ -3263,6 +3364,7 @@ void plp_memory_alloc(uint32_t category, uint64_t bytes)
   if (category != 0 && category <= mem.count)
   {
     plp_memory_category_state* c = &mem.categories[category - 1];
+    c->source = PLP_CATEGORY_HOOK;
     plp_add_bytes_locked(category, (int64_t)bytes);
     ++c->own_allocations;
     ++c->allocs;
@@ -3276,6 +3378,7 @@ void plp_memory_free(uint32_t category, uint64_t bytes)
   if (category != 0 && category <= mem.count)
   {
     plp_memory_category_state* c = &mem.categories[category - 1];
+    c->source = PLP_CATEGORY_HOOK;
     plp_add_bytes_locked(category, -(int64_t)bytes);
     --c->own_allocations;
     ++c->frees;
@@ -3286,10 +3389,9 @@ void plp_memory_free(uint32_t category, uint64_t bytes)
 void plp_memory_stats(uint32_t category, uint64_t bytes, uint64_t peak_bytes, uint64_t allocs, uint64_t frees)
 {
   plp_lock_acquire(&mem.lock);
-  if (category != 0 && category <= mem.count)
+  if (category != 0 && category <= mem.count && plp_set_sample_locked(category, bytes))
   {
     plp_memory_category_state* c = &mem.categories[category - 1];
-    plp_add_bytes_locked(category, (int64_t)bytes - c->own_bytes);
     /* the category's own peak is a lower bound of its subtree's peak, which is otherwise only sampled at these calls */
     if (peak_bytes > (uint64_t)INT64_MAX)
       peak_bytes = (uint64_t)INT64_MAX;
@@ -3298,6 +3400,21 @@ void plp_memory_stats(uint32_t category, uint64_t bytes, uint64_t peak_bytes, ui
     c->allocs = allocs;
     c->frees = frees;
     c->own_allocations = allocs >= frees ? (int64_t)(allocs - frees) : 0;
+  }
+  plp_lock_release(&mem.lock);
+}
+
+void plp_memory_unpublish(uint32_t category)
+{
+  plp_lock_acquire(&mem.lock);
+  if (category != 0 && category <= mem.count)
+  {
+    const enum plp_category_source source = mem.categories[category - 1].source;
+    if (source == PLP_CATEGORY_REGISTERED || source == PLP_CATEGORY_SAMPLE)
+    {
+      mem.publish_empty = 1;
+      plp_unpublish_locked(category);
+    }
   }
   plp_lock_release(&mem.lock);
 }
