@@ -1,4 +1,5 @@
 #include <pprf/Analysis.h>
+#include <pprf/ScopeCalls.h>
 
 #include <algorithm>
 #include <cmath>
@@ -80,12 +81,13 @@ namespace pprf
       return result;
     }
 
-    void AddCall(Accumulator& acc, std::uint64_t frameIndex, double ms, double selfMs)
+    void AddCall(Accumulator& acc, std::uint64_t frameIndex, double ms, double selfMs, std::uint64_t previousUs = 0)
     {
-      ++acc.calls;
+      if (previousUs == 0)
+        ++acc.calls;
       acc.totalMs += ms;
       acc.selfMs += selfMs;
-      acc.maxMs = std::max(acc.maxMs, ms);
+      acc.maxMs = std::max(acc.maxMs, previousUs / 1000.0 + ms);
 
       if (acc.lastFrame != frameIndex)
       {
@@ -226,6 +228,7 @@ namespace pprf
     std::unordered_map<std::uint32_t, Accumulator> byName;
     std::vector<double> selfUs;
     std::vector<std::size_t> stack;
+    ScopeCalls calls;
 
     for (const FrameRecord& f : capture.GetFrames())
     {
@@ -255,7 +258,8 @@ namespace pprf
         for (std::size_t i = 0; i < p.scopes.size(); ++i)
         {
           const Scope& s = p.scopes[i];
-          AddCall(byName[s.nameId], f.frame.frameIndex, s.durationUs / 1000.0, std::max(0.0, selfUs[i]) / 1000.0);
+          AddCall(byName[s.nameId], f.frame.frameIndex, s.durationUs / 1000.0, std::max(0.0, selfUs[i]) / 1000.0,
+                  calls.PreviousUs(f.frame, p.threadId, s));
         }
       }
     }

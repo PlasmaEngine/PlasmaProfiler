@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <thread>
 
 #if defined(_WIN32)
@@ -225,8 +226,9 @@ TEST(SdkStraddlingScopes)
   config.capture_path = pathString.c_str();
   CHECK_EQ(plp_init(&config), 0);
 
-  // "Long" spans three frame boundaries; it is sent with the frame it ends in, clipped and flagged Straddle
+  // The frame thread can sample its own open stack at every boundary.
   PLP_SCOPE_BEGIN("Long");
+  Spin(std::chrono::microseconds(200));
   for (int i = 0; i < 4; ++i)
   {
     PLP_FRAME();
@@ -252,15 +254,206 @@ TEST(SdkStraddlingScopes)
         if (capture->GetString(s.nameId) != "Long")
           continue;
 
+        CHECK_EQ(f.frame.frameIndex, static_cast<std::uint64_t>(found + 1));
+        CHECK_EQ((s.flags & ScopeFlags::Straddle) != 0, found != 0);
+        CHECK_EQ((f.frame.flags & FrameFlags::Straddle) != 0, found != 0);
+        if (found != 0)
+          CHECK_EQ(s.beginDeltaUs, 0u);
+        CHECK(s.beginDeltaUs + s.durationUs <= f.frame.cpuUs);
         ++found;
-        CHECK(s.flags & ScopeFlags::Straddle);
-        CHECK_EQ(s.beginDeltaUs, 0u);
-        CHECK(f.frame.flags & FrameFlags::Straddle);
       }
     }
   }
-  CHECK_EQ(found, 1);
+  CHECK_EQ(found, 5);
+  const auto stats = AggregateScopes(*capture);
+  const auto* span = Find(stats, "Long");
+  CHECK(span && span->calls == 1 && span->frames == 5);
+  if (span)
+    CHECK_NEAR(span->maxMs, span->totalMs, 1e-6);
 
+  std::filesystem::remove(path);
+}
+
+TEST(SdkFrameLocalHitch)
+{
+  const auto path = TempCapture("plasma_profiler_hitch_slices.plprof");
+  const std::string file = path.string();
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.frame_budget_ms = 0.5;
+  config.capture_path = file.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  for (int i = 0; i < 6; ++i)
+  {
+    PLP_SCOPE_BEGIN("Baseline");
+    Spin(std::chrono::microseconds(50));
+    PLP_SCOPE_END();
+    PLP_FRAME();
+  }
+
+  const auto first = plp_frame_index();
+  PLP_SCOPE_BEGIN("Across");
+  Spin(std::chrono::microseconds(1300));
+  PLP_SCOPE_BEGIN("Child");
+  Spin(std::chrono::microseconds(300));
+  PLP_FRAME();
+  Spin(std::chrono::microseconds(2400));
+  PLP_SCOPE_END();
+  Spin(std::chrono::microseconds(300));
+  PLP_FRAME();
+  Spin(std::chrono::microseconds(1200));
+  PLP_SCOPE_END();
+  plp_shutdown();
+
+  const auto capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (!capture)
+    return;
+
+  for (std::uint64_t index = first; index <= first + 2; ++index)
+  {
+    const auto* frame = capture->FindFrame(index);
+    const auto& hitches = capture->GetHitches();
+    const auto it = std::find_if(hitches.begin(), hitches.end(), [index](const Hitch& h) { return h.frameIndex == index; });
+    CHECK(frame && it != hitches.end());
+    if (!frame || it == hitches.end())
+      continue;
+
+    std::uint32_t outer = 0, child = 0;
+    for (const auto& thread : frame->threadScopes)
+      for (const auto& scope : thread.scopes)
+      {
+        CHECK(scope.beginDeltaUs + scope.durationUs <= frame->frame.cpuUs);
+        if (capture->GetString(scope.nameId) == "Across")
+          outer = scope.durationUs;
+        if (capture->GetString(scope.nameId) == "Child")
+          child = scope.durationUs;
+      }
+
+    CHECK(outer > child);
+    CHECK_EQ(child > 0, index != first + 2);
+    bool sawParent = false, sawChild = false;
+    for (const auto& culprit : it->culprits)
+    {
+      CHECK(culprit.ms <= it->frameMs + 0.001f);
+      if (capture->GetString(culprit.nameId) == "Across")
+      {
+        CHECK_NEAR(culprit.ms, (outer - child) / 1000.0, 0.001);
+        sawParent = true;
+      }
+      if (capture->GetString(culprit.nameId) == "Child")
+      {
+        CHECK_NEAR(culprit.ms, child / 1000.0, 0.001);
+        sawChild = true;
+      }
+    }
+    CHECK(sawParent);
+    CHECK_EQ(sawChild, child > 0);
+  }
+  const auto stats = AggregateScopes(*capture);
+  const auto* outer = Find(stats, "Across");
+  const auto* child = Find(stats, "Child");
+  CHECK(outer && outer->calls == 1 && outer->frames == 3);
+  CHECK(child && child->calls == 1 && child->frames == 2);
+  if (outer && child)
+    CHECK_NEAR(outer->selfMs, outer->totalMs - child->totalMs, 0.001);
+  std::filesystem::remove(path);
+}
+
+TEST(SdkLateWorkerSlices)
+{
+  const auto path = TempCapture("plasma_profiler_worker_slices.plprof");
+  const std::string file = path.string();
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.capture_path = file.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  std::promise<void> started, finish;
+  std::thread worker([&] {
+    PLP_THREAD_NAME("Late worker", PLP_THREAD_WORKER);
+    PLP_SCOPE_BEGIN("Long worker scope");
+    started.set_value();
+    finish.get_future().wait();
+    Spin(std::chrono::microseconds(200));
+    PLP_SCOPE_END();
+  });
+  started.get_future().wait();
+  for (int i = 0; i < 3; ++i)
+  {
+    Spin(std::chrono::microseconds(200));
+    PLP_FRAME();
+  }
+  finish.set_value();
+  worker.join();
+  plp_shutdown();
+
+  const auto capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (!capture)
+    return;
+  const auto stats = AggregateScopes(*capture);
+  const auto* span = Find(stats, "Long worker scope");
+  // Frames 1 and 2 had already been sent. The pending frame and the final frame still have a valid intersection.
+  CHECK(span && span->calls == 1 && span->frames == 2);
+  for (const auto& f : capture->GetFrames())
+    for (const auto& thread : f.threadScopes)
+      for (const auto& scope : thread.scopes)
+        if (capture->GetString(scope.nameId) == "Long worker scope")
+        {
+          CHECK(f.frame.frameIndex == 3 || f.frame.frameIndex == 4);
+          CHECK(scope.flags & ScopeFlags::Straddle);
+          CHECK_EQ(scope.beginDeltaUs, 0u);
+          CHECK(scope.durationUs <= f.frame.cpuUs);
+        }
+  std::filesystem::remove(path);
+}
+
+TEST(SdkScopeSessionRestart)
+{
+  const auto path = TempCapture("plasma_profiler_session_restart.plprof");
+  const std::string file = path.string();
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.frame_budget_ms = 0.1;
+  config.capture_path = file.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+  PLP_SCOPE_BEGIN("Earlier session");
+  PLP_SCOPE_BEGIN("Measured");
+  Spin(std::chrono::microseconds(2000));
+  PLP_SCOPE_END();
+  plp_shutdown();
+
+  CHECK_EQ(plp_init(&config), 0);
+  PLP_SCOPE_BEGIN("Measured");
+  Spin(std::chrono::microseconds(500));
+  PLP_SCOPE_END();
+  PLP_SCOPE_END(); // the root belongs to the earlier recording
+  plp_shutdown();
+
+  const auto capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (!capture)
+    return;
+  const auto stats = AggregateScopes(*capture);
+  CHECK_EQ(stats.size(), 1u);
+  CHECK(Find(stats, "Measured") != nullptr);
+  CHECK(Find(stats, "Earlier session") == nullptr);
+  for (const auto& f : capture->GetFrames())
+    for (const auto& thread : f.threadScopes)
+      for (const auto& scope : thread.scopes)
+        CHECK_EQ(scope.depth, 0u);
+  const auto& hitches = capture->GetHitches();
+  CHECK_EQ(hitches.size(), 1u);
+  if (!hitches.empty())
+  {
+    CHECK_EQ(capture->GetString(hitches.front().culprits[0].nameId), "Measured");
+    CHECK_EQ(hitches.front().culprits[0].medianMs, 0.0f);
+  }
   std::filesystem::remove(path);
 }
 
@@ -958,6 +1151,125 @@ TEST(SdkGpuPassesFromOwnTimer)
   std::filesystem::remove(path);
 }
 
+TEST(SdkGpuBusyTimeAcrossBatches)
+{
+  const auto path = TempCapture("plasma_profiler_gpu_batches.plprof");
+  const std::string file = path.string();
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.capture_path = file.c_str();
+
+  for (int order = 0; order < 3; ++order)
+  {
+    CHECK_EQ(plp_init(&config), 0);
+    const std::uint64_t target = plp_frame_index();
+    plp_gpu_calibrate(plp_time_us(), 0, 1000000);
+    PLP_FRAME();
+    PLP_FRAME(); // the target has already been sent
+    plp_gpu_frame(target);
+
+    auto graphics = [] { plp_gpu_pass(PLP_GPU_GRAPHICS, "Repeated", 100, 1100, 0); };
+    auto compute = [] { plp_gpu_pass(PLP_GPU_COMPUTE, "Repeated", 600, 1600, 0); };
+    if (order == 2)
+      compute();
+    else
+      graphics();
+    if (order != 0)
+      PLP_FRAME();
+    if (order == 2)
+      graphics();
+    else
+      compute();
+    PLP_FRAME();
+
+    // Nested and duplicate intervals add no busy time. Views and unavailable timestamps do not contribute.
+    plp_gpu_pass(PLP_GPU_COPY, "Nested", 700, 800, 0);
+    plp_gpu_pass(PLP_GPU_GRAPHICS, "Repeated", 100, 1100, 0);
+    plp_gpu_pass(PLP_GPU_GRAPHICS, "View", 0, 4000, PLP_GPU_PASS_VIEW);
+    plp_gpu_pass(PLP_GPU_GRAPHICS, "Unknown", 0, 4000, PLP_GPU_PASS_NO_TIMING);
+    plp_gpu_pass(PLP_GPU_GRAPHICS, "Zero", 2300, 2300, 0);
+    PLP_FRAME();
+
+    // Reuse the same slot. Late results for the evicted frame must be dropped.
+    while (plp_frame_index() < target + 258)
+      PLP_FRAME();
+    plp_gpu_frame(target);
+    plp_gpu_pass(PLP_GPU_GRAPHICS, "Too late", 0, 5000, 0);
+    plp_gpu_frame(target + 256);
+    plp_gpu_pass(PLP_GPU_COPY, "Repeated", 50, 100, 0);
+    plp_gpu_pass(PLP_GPU_COPY, "Gap", 200, 230, 0);
+    plp_shutdown();
+
+    plp_stats stats;
+    plp_get_stats(&stats);
+    CHECK_EQ(stats.gpu_passes_dropped, 1u);
+    CHECK_EQ(stats.gpu_passes_sent, 9u);
+    const auto capture = Capture::Load(path);
+    CHECK(capture.has_value());
+    if (!capture)
+      return;
+
+    const auto* first = capture->FindFrame(target);
+    const auto* reused = capture->FindFrame(target + 256);
+    CHECK(first && reused);
+    if (!first || !reused)
+      return;
+    CHECK_EQ(first->frame.gpuUs, 1500u);
+    CHECK_EQ(reused->frame.gpuUs, 80u);
+    CHECK((first->frame.flags & (FrameFlags::GpuPending | FrameFlags::Truncated)) == 0);
+    unsigned occurrences = 0;
+    for (const auto& packet : first->gpu)
+      for (const auto& pass : packet.passes)
+        if (capture->GetString(pass.nameId) == "Repeated")
+        {
+          CHECK_EQ(pass.occurrence, occurrences);
+          ++occurrences;
+        }
+    CHECK_EQ(occurrences, 3u);
+    const auto* pass = FindPass(*capture, *reused, "Repeated");
+    CHECK(pass && pass->occurrence == 0);
+  }
+  std::filesystem::remove(path);
+}
+
+TEST(SdkGpuOccurrenceLimit)
+{
+  const auto path = TempCapture("plasma_profiler_gpu_limit.plprof");
+  const std::string file = path.string();
+  plp_config config;
+  plp_config_defaults(&config);
+  config.listen_port = 0;
+  config.capture_path = file.c_str();
+  CHECK_EQ(plp_init(&config), 0);
+
+  const auto name = plp_string("Repeated pass");
+  plp_gpu_calibrate(plp_time_us(), 0, 1000000);
+  plp_gpu_frame(plp_frame_index());
+  PLP_FRAME();
+  PLP_FRAME();
+  for (int i = 0; i < 65536; ++i)
+    plp_gpu_pass_id(PLP_GPU_GRAPHICS, name, 1, 10, 0);
+  PLP_FRAME();
+  plp_gpu_pass_id(PLP_GPU_GRAPHICS, name, 1, 100, 0);
+  plp_shutdown();
+
+  plp_stats stats;
+  plp_get_stats(&stats);
+  CHECK_EQ(stats.gpu_passes_dropped, 1u);
+  CHECK_EQ(stats.gpu_passes_sent, 65536u);
+  const auto capture = Capture::Load(path);
+  CHECK(capture.has_value());
+  if (capture)
+  {
+    const auto* f = capture->FindFrame(1);
+    CHECK(f && f->frame.gpuUs == 9 && (f->frame.flags & FrameFlags::Truncated));
+    if (f && !f->gpu.empty() && !f->gpu[0].passes.empty())
+      CHECK_EQ(f->gpu[0].passes.back().occurrence, 65535u);
+  }
+  std::filesystem::remove(path);
+}
+
 // Memory categories form a tree whose parents include their children; allocator hooks count allocations. One Memory
 // packet goes out per frame.
 TEST(SdkMemoryCategories)
@@ -1171,11 +1483,20 @@ TEST(SdkDetailGatesGpuAndMemory)
     SendControl(s, control);
 
     phase.first = plp_frame_index();
+    std::uint64_t lateStart = 0;
     for (int i = 0; i < 10; ++i)
     {
       PLP_FRAME();
       const std::uint64_t now = plp_time_us();
       plp_gpu_pass(PLP_GPU_GRAPHICS, "Gated pass", Ticks(now), Ticks(now + 20), 0);
+      if (i == 2)
+        lateStart = now;
+      if (i == 5)
+      {
+        plp_gpu_frame(phase.first + 3);
+        plp_gpu_pass(PLP_GPU_COMPUTE, "Gated pass", Ticks(lateStart + 10), Ticks(lateStart + 30), 0);
+        plp_gpu_frame(0);
+      }
       plp_memory_alloc(pool, 64);
       Spin(std::chrono::microseconds(100));
     }
@@ -1204,6 +1525,11 @@ TEST(SdkDetailGatesGpuAndMemory)
   // a change of detail applies from the next frame sent: leave two frames of margin at each end of a phase
   for (const Phase& phase : phases)
   {
+    // Summary omits the pass list but still needs the same corrected frame total.
+    const auto* corrected = live.FindFrame(phase.first + 3);
+    CHECK(corrected && corrected->frame.gpuUs == 30u);
+    CHECK(corrected && corrected->gpu.size() == (phase.detail == Detail::Summary ? 0u : 2u));
+
     std::size_t frames = 0, withGpu = 0, withMemory = 0;
     for (std::uint64_t index = phase.first + 2; index + 2 <= phase.last; ++index)
     {
@@ -1233,6 +1559,11 @@ TEST(SdkDetailGatesGpuAndMemory)
     CHECK_EQ(file->GetMemory().size(), file->GetFrames().size());
     CHECK(!file->GetMemory().empty() && !file->GetMemory().back().detail.groups.empty() &&
       file->GetMemory().back().detail.groups.front().name == "Game/Live");
+    for (const Phase& phase : phases)
+    {
+      const auto* corrected = file->FindFrame(phase.first + 3);
+      CHECK(corrected && corrected->frame.gpuUs == 30u && corrected->gpu.size() == 2);
+    }
     memory::Index recorded(file->GetMemory());
     for (const auto& sample : live.GetMemory())
     {

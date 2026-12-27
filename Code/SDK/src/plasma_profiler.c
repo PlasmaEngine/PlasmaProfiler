@@ -4,9 +4,9 @@
  * How it works:
  * - Every thread records finished scopes (name, begin, end, depth) into its own buffer, guarded by a per-thread lock
  *   that only plp_frame() contends for.
- * - plp_frame() closes the current frame and encodes the frame before it. The one-frame delay lets scopes that began
- *   in a frame and end early in the next one arrive before their frame is sent. Scopes that end later still are sent
- *   with the frame in which they end, flagged Straddle and clipped to that frame's begin.
+ * - plp_frame() closes the current frame and encodes the frame before it. Completed scopes are intersected with
+ *   each unsent frame. A continuation starts at zero and carries Straddle. The calling thread also knows its own
+ *   open scopes. Other threads publish completed records only, so already sent frames are never reconstructed.
  * - Encoded packets are appended to the capture file and to the outbox of the connected viewer. A server thread
  *   accepts one viewer at a time, sends the outbox and reads control packets.
  * - The viewer's subscription (stopped or not, detail level, thread mask) only changes what it is sent. When it asks
@@ -116,13 +116,15 @@ enum
   PPRF_FRAME_STRADDLE = 1,
   PPRF_FRAME_GPU_PENDING = 2,
   PPRF_FRAME_HITCH = 4,
+  PPRF_FRAME_TRUNCATED = 16,
   PPRF_SCOPE_STRADDLE = 1,
 
   PLP_MAX_DEPTH = 255,
   PLP_PORT_ATTEMPTS = 10,
   PLP_FRAME_RING = 256,          /* frames remembered for GPU passes that arrive late; older passes are dropped */
   PLP_GPU_SETTLE_FRAMES = 32,    /* a frame this far behind one with GPU results gets none: it stops waiting */
-  PLP_MAX_GPU_RECORDS = 65536,   /* GPU passes waiting for their frame */
+  PLP_MAX_GPU_RECORDS = 65536,   /* pending passes and per-frame limit (16-bit occurrence) */
+  PLP_GPU_HISTORY_SLOTS = 1048576, /* at most 32 MiB of interval and occurrence storage across the ring */
   PLP_GPU_QUEUES = 3
 };
 
@@ -314,6 +316,7 @@ typedef struct plp_record
 {
   uint32_t name_id;
   uint8_t depth;
+  uint8_t straddle;
   uint64_t begin_us;
   uint64_t end_us;
 } plp_record;
@@ -334,6 +337,7 @@ typedef struct plp_thread
   plp_record* records;
   size_t record_count;
   size_t record_capacity;
+  uint64_t session_begin_us; /* ignore scopes still open across a session restart */
 
   plp_open_scope stack[PLP_MAX_DEPTH];
   uint32_t depth;     /* may exceed PLP_MAX_DEPTH; deeper scopes are counted and ignored */
@@ -459,6 +463,27 @@ typedef struct plp_gpu_record
   uint8_t flags;
 } plp_gpu_record;
 
+typedef struct plp_interval
+{
+  uint64_t begin;
+  uint64_t end;
+} plp_interval;
+
+typedef struct plp_gpu_name
+{
+  uint32_t id;
+  uint32_t count; /* 0 = empty */
+} plp_gpu_name;
+
+typedef struct plp_gpu_history
+{
+  plp_interval* intervals; /* disjoint busy ranges, reused as scratch while merging another batch */
+  plp_gpu_name* names;     /* open-addressed occurrence counts, twice capacity */
+  size_t interval_count;
+  size_t pass_count;
+  size_t capacity;
+} plp_gpu_history;
+
 /* A frame already sent, kept so GPU passes can find it and it can be sent again with its GPU time. */
 typedef struct plp_sent_frame
 {
@@ -468,6 +493,7 @@ typedef struct plp_sent_frame
   uint16_t flags;      /* as sent to the file */
   uint16_t live_flags; /* as sent to the viewer */
   uint64_t gpu_us;     /* GPU time so far: how long at least one queue was busy with the frame's passes */
+  plp_gpu_history history;
 } plp_sent_frame;
 
 static struct
@@ -515,6 +541,7 @@ static struct
   size_t gpu_record_capacity;
   int gpu_last_valid;       /* gpu_records[gpu_record_count - 1] is the pass reported last */
   plp_sent_frame sent_frames[PLP_FRAME_RING];
+  size_t gpu_history_slots;
   uint64_t last_sent_frame; /* index of the newest frame sent */
   uint64_t gpu_newest_frame; /* the newest frame with GPU results */
   int gpu_settle_all;        /* at shutdown: no frame waits for GPU timing any more */
@@ -1078,35 +1105,60 @@ static uint32_t plp_clamp32(uint64_t v)
   return v > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)v;
 }
 
-/* Moves the records of 't' that begin before 'end_us' into 'out' and keeps the rest. Returns the count moved. */
+/* An outer scope can still belong to the session that just ended. Only inspect the calling thread's own stack. */
+static uint8_t plp_session_depth(const plp_thread* t, size_t depth)
+{
+  size_t skipped = 0;
+  while (skipped < depth && t->stack[skipped].begin_us < t->session_begin_us)
+    ++skipped;
+  return (uint8_t)(depth - skipped);
+}
+
+/* Keep the original interval for a later frame. Never read a worker's open stack from the frame thread. */
 static size_t plp_take_records(plp_thread* t, uint64_t end_us, plp_record** out, size_t* out_capacity)
 {
+  const size_t open = t == t_thread ? (t->depth < PLP_MAX_DEPTH ? t->depth : PLP_MAX_DEPTH) : 0;
   size_t taken = 0;
   size_t kept = 0;
   size_t i;
 
   plp_lock_acquire(&t->lock);
 
-  if (*out_capacity < t->record_count)
+  if (*out_capacity < t->record_count + open)
   {
-    plp_record* grown = (plp_record*)realloc(*out, t->record_count * sizeof(plp_record));
+    plp_record* grown = (plp_record*)realloc(*out, (t->record_count + open) * sizeof(plp_record));
     if (!grown)
     {
       plp_lock_release(&t->lock);
       return 0;
     }
     *out = grown;
-    *out_capacity = t->record_count;
+    *out_capacity = t->record_count + open;
   }
 
   for (i = 0; i < t->record_count; ++i)
   {
-    if (t->records[i].begin_us < end_us)
-      (*out)[taken++] = t->records[i];
-    else
-      t->records[kept++] = t->records[i];
+    const plp_record record = t->records[i];
+    if (record.begin_us < end_us)
+      (*out)[taken++] = record;
+    if (record.begin_us >= end_us || record.end_us > end_us)
+      t->records[kept++] = record;
   }
   t->record_count = kept;
+
+  for (i = 0; i < open; ++i)
+  {
+    const plp_open_scope* scope = &t->stack[i];
+    if (scope->begin_us >= t->session_begin_us && scope->begin_us < end_us)
+    {
+      plp_record* segment = &(*out)[taken++];
+      segment->name_id = scope->name_id;
+      segment->depth = plp_session_depth(t, i);
+      segment->straddle = 0;
+      segment->begin_us = scope->begin_us;
+      segment->end_us = end_us;
+    }
+  }
 
   plp_lock_release(&t->lock);
   return taken;
@@ -1157,19 +1209,16 @@ static size_t plp_encode_scopes(plp_buffer* b, const plp_frame_info* frame, cons
   for (i = 0; i < count; ++i)
   {
     const plp_record* r = &records[i];
-    const int straddle = r->begin_us < frame->begin_us;
-    const uint64_t begin = straddle ? frame->begin_us : r->begin_us;
-
     if (r->depth >= max_depth)
       continue;
 
     plp_var(b, r->name_id);
-    plp_var(b, plp_clamp32(begin - frame->begin_us));
-    plp_var(b, plp_clamp32(r->end_us > begin ? r->end_us - begin : 0));
+    plp_var(b, plp_clamp32(r->begin_us - frame->begin_us));
+    plp_var(b, plp_clamp32(r->end_us - r->begin_us));
     plp_u8(b, r->depth);
-    plp_u8(b, straddle ? PPRF_SCOPE_STRADDLE : 0);
+    plp_u8(b, r->straddle ? PPRF_SCOPE_STRADDLE : 0);
 
-    if (straddle)
+    if (r->straddle)
       *frame_flags |= PPRF_FRAME_STRADDLE;
   }
   plp_end_packet(b, p);
@@ -1296,7 +1345,7 @@ static void plp_self_times(const plp_record* records, size_t count, plp_name_tim
 
     while (top > 0 && records[stack[top - 1]].depth >= records[i].depth)
       --top;
-    if (top > 0)
+    if (top > 0 && records[stack[top - 1]].depth + 1 == records[i].depth)
     {
       plp_name_time* parent = &out[stack[top - 1]];
       parent->self_us = parent->self_us > out[i].self_us ? parent->self_us - out[i].self_us : 0;
@@ -1556,12 +1605,6 @@ static int plp_compare_gpu_records(const void* a, const void* b)
   return 0;
 }
 
-typedef struct plp_interval
-{
-  uint64_t begin;
-  uint64_t end;
-} plp_interval;
-
 static int plp_compare_intervals(const void* a, const void* b)
 {
   const plp_interval* ia = (const plp_interval*)a;
@@ -1569,27 +1612,84 @@ static int plp_compare_intervals(const void* a, const void* b)
   return ia->begin < ib->begin ? -1 : ia->begin > ib->begin ? 1 : 0;
 }
 
-/* How long at least one of the passes ran: overlapping passes (async compute next to graphics) count once, and the
-   gaps in which every queue waited count not at all. */
-static uint64_t plp_busy_us(const plp_gpu_record* records, size_t count)
+static plp_gpu_name* plp_gpu_name_slot(plp_gpu_name* names, size_t capacity, uint32_t id)
 {
-  static plp_interval* intervals;
-  static size_t capacity;
-  uint64_t busy = 0;
-  uint64_t begin = 0;
-  uint64_t end = 0;
-  size_t n = 0;
+  const size_t mask = capacity * 2 - 1;
+  size_t slot = (id * 2654435761u) & mask;
+  while (names[slot].count && names[slot].id != id)
+    slot = (slot + 1) & mask;
+  names[slot].id = id;
+  return &names[slot];
+}
+
+/* Keep ordinary storage across ring turns, but retire a burst so it cannot starve later frames. */
+static void plp_reset_gpu_history(plp_gpu_history* h, int shutdown)
+{
+  if (shutdown || h->capacity > PLP_GPU_HISTORY_SLOTS / PLP_FRAME_RING)
+  {
+    g.gpu_history_slots -= h->capacity;
+    free(h->names);
+    free(h->intervals);
+    memset(h, 0, sizeof(*h));
+  }
+  else if (h->pass_count)
+  {
+    memset(h->names, 0, 2 * h->capacity * sizeof(*h->names));
+    h->pass_count = 0;
+    h->interval_count = 0;
+  }
+}
+
+/* Admit a whole batch before emitting any packet, so history and the pass list always describe the same work. */
+static int plp_reserve_gpu_history(plp_gpu_history* h, size_t extra)
+{
+  const size_t needed = h->pass_count + extra;
+  size_t capacity = h->capacity ? h->capacity : 8;
+  plp_gpu_name* names;
+  plp_interval* intervals;
   size_t i;
 
-  if (capacity < count)
+  if (needed <= h->capacity)
+    return 1;
+  if (needed > PLP_MAX_GPU_RECORDS)
+    return 0;
+  while (capacity < needed)
+    capacity *= 2;
+  if (g.gpu_history_slots + capacity - h->capacity > PLP_GPU_HISTORY_SLOTS)
+    return 0;
+
+  names = (plp_gpu_name*)calloc(2 * capacity, sizeof(*names));
+  if (!names)
+    return 0;
+  intervals = (plp_interval*)realloc(h->intervals, capacity * sizeof(*intervals));
+  if (!intervals)
   {
-    plp_interval* grown = (plp_interval*)realloc(intervals, count * sizeof(plp_interval));
-    if (!grown)
-      return 0;
-    intervals = grown;
-    capacity = count;
+    free(names);
+    return 0;
   }
 
+  for (i = 0; i < h->capacity * 2; ++i)
+    if (h->names[i].count)
+      *plp_gpu_name_slot(names, capacity, h->names[i].id) = h->names[i];
+
+  free(h->names);
+  h->names = names;
+  h->intervals = intervals;
+  g.gpu_history_slots += capacity - h->capacity;
+  h->capacity = capacity;
+  return 1;
+}
+
+/* Merge the batch with the union already reported for this frame. Time is measured across all queues. */
+static uint64_t plp_busy_us(plp_gpu_history* h, const plp_gpu_record* records, size_t count)
+{
+  plp_interval* intervals = h->intervals;
+  size_t n = h->interval_count;
+  size_t merged = 0;
+  size_t i;
+  uint64_t busy = 0;
+
+  h->pass_count += count;
   for (i = 0; i < count; ++i)
   {
     if ((records[i].flags & (PLP_GPU_PASS_NO_TIMING | PLP_GPU_PASS_VIEW)) || records[i].end_us <= records[i].begin_us)
@@ -1598,23 +1698,20 @@ static uint64_t plp_busy_us(const plp_gpu_record* records, size_t count)
     intervals[n].end = records[i].end_us;
     ++n;
   }
-  if (n == 0)
-    return 0;
 
-  qsort(intervals, n, sizeof(plp_interval), plp_compare_intervals);
-  begin = intervals[0].begin;
-  end = intervals[0].end;
-  for (i = 1; i < n; ++i)
+  qsort(intervals, n, sizeof(*intervals), plp_compare_intervals);
+  for (i = 0; i < n; ++i)
   {
-    if (intervals[i].begin > end)
-    {
-      busy += end - begin;
-      begin = intervals[i].begin;
-    }
-    if (intervals[i].end > end)
-      end = intervals[i].end;
+    if (!merged || intervals[i].begin > intervals[merged - 1].end)
+      intervals[merged++] = intervals[i];
+    else if (intervals[i].end > intervals[merged - 1].end)
+      intervals[merged - 1].end = intervals[i].end;
   }
-  return busy + (end - begin);
+
+  h->interval_count = merged;
+  for (i = 0; i < merged; ++i)
+    busy += intervals[i].end - intervals[i].begin;
+  return busy;
 }
 
 /* Frames with no GPU work (start-up, a loading screen) get no results: once a much newer frame has its results, or
@@ -1679,6 +1776,13 @@ static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter
       continue;
     }
 
+    if (!plp_reserve_gpu_history(&f->history, n))
+    {
+      g.stats.gpu_passes_dropped += n;
+      f->flags |= PPRF_FRAME_TRUNCATED;
+      f->live_flags |= PPRF_FRAME_TRUNCATED;
+    }
+    else
     {
       int pass;
       size_t p = plp_begin_packet(b, PPRF_GPU, 0);
@@ -1706,11 +1810,7 @@ static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter
       {
         const plp_gpu_record* r = &g.gpu_records[first + (size_t)pass];
         const uint64_t begin = r->begin_us > f->begin_us ? r->begin_us : f->begin_us;
-        uint32_t occurrence = 0;
-        int earlier;
-
-        for (earlier = 0; earlier < pass; ++earlier)
-          occurrence += g.gpu_records[first + (size_t)earlier].name_id == r->name_id;
+        const uint32_t occurrence = plp_gpu_name_slot(f->history.names, f->history.capacity, r->name_id)->count++;
 
         for (o = 0; o < output_count; ++o)
         {
@@ -1731,13 +1831,13 @@ static void plp_flush_gpu(plp_buffer* b, plp_buffer* live, const plp_live_filter
       if (to_live)
         plp_end_packet(live, lp);
       g.stats.gpu_passes_sent += n;
+      f->gpu_us = plp_busy_us(&f->history, &g.gpu_records[first], n);
     }
 
     if (frame_index > g.gpu_newest_frame)
       g.gpu_newest_frame = frame_index;
 
-    /* the frame again, with its GPU time; passes of one frame that arrive in several batches add up */
-    f->gpu_us += plp_busy_us(&g.gpu_records[first], n);
+    /* The latest frame packet carries the union across all its accepted batches. */
     f->flags = (uint16_t)(f->flags & ~PPRF_FRAME_GPU_PENDING);
     f->live_flags = (uint16_t)(f->live_flags & ~PPRF_FRAME_GPU_PENDING);
     plp_write_frame_packet(b, f->index, f->begin_us, f->end_us, f->gpu_us, f->flags);
@@ -1781,8 +1881,18 @@ static void plp_encode_frame(plp_buffer* b, const plp_frame_info* frame, plp_buf
 
     for (i = 0; i < count; ++i)
     {
-      if (records[i].end_us - records[i].begin_us >= g.config.min_scope_us)
-        records[kept++] = records[i];
+      plp_record r = records[i];
+      /* Apply the threshold to the original span. The file, live timeline and hitch math share the same slice. */
+      if (r.end_us < r.begin_us || r.end_us - r.begin_us < g.config.min_scope_us)
+        continue;
+      r.straddle = r.begin_us < frame->begin_us;
+      if (r.straddle && r.end_us <= frame->begin_us)
+        continue;
+      if (r.straddle)
+        r.begin_us = frame->begin_us;
+      if (r.end_us > frame->end_us)
+        r.end_us = frame->end_us;
+      records[kept++] = r;
     }
     count = kept;
 
@@ -1823,6 +1933,7 @@ static void plp_encode_frame(plp_buffer* b, const plp_frame_info* frame, plp_buf
   /* remembered for GPU passes that arrive later */
   {
     plp_sent_frame* f = &g.sent_frames[frame->index % PLP_FRAME_RING];
+    plp_reset_gpu_history(&f->history, 0);
     f->index = frame->index;
     f->begin_us = frame->begin_us;
     f->end_us = frame->end_us;
@@ -2377,6 +2488,9 @@ int plp_init(const plp_config* config)
     }
   }
 
+  g.main_frames = 0;
+  if (g.usual)
+    memset(g.usual, 0, g.usual_capacity * sizeof(*g.usual));
   g.frame_index = 1;
   g.frame_begin_us = plp_now_us();
   g.has_pending = 0;
@@ -2403,6 +2517,7 @@ int plp_init(const plp_config* config)
     {
       plp_lock_acquire(&t->lock);
       t->record_count = 0;
+      t->session_begin_us = g.frame_begin_us;
       plp_lock_release(&t->lock);
     }
   }
@@ -2467,7 +2582,7 @@ int plp_shutdown_checked(void)
     return -1;
   }
 
-  /* the pending frame and the current one; scopes still open are dropped */
+  /* the pending frame and the current one, including the caller's own open scopes up to shutdown */
   if (g.has_pending)
   {
     plp_flush_locked(&g.pending, 0, 0, 0);
@@ -2486,6 +2601,11 @@ int plp_shutdown_checked(void)
 
   /* passes for frames that never closed cannot be placed */
   g.stats.gpu_passes_dropped += g.gpu_record_count;
+  {
+    size_t i;
+    for (i = 0; i < PLP_FRAME_RING; ++i)
+      plp_reset_gpu_history(&g.sent_frames[i].history, 1);
+  }
   g.gpu_record_count = 0;
   g.gpu_last_valid = 0;
 
@@ -2606,9 +2726,15 @@ void plp_scope_end(void)
   record.name_id = t->stack[t->depth].name_id;
   record.begin_us = t->stack[t->depth].begin_us;
   record.end_us = plp_now_us();
-  record.depth = (uint8_t)t->depth;
+  record.straddle = 0;
 
   plp_lock_acquire(&t->lock);
+  if (record.begin_us < t->session_begin_us)
+  {
+    plp_lock_release(&t->lock);
+    return;
+  }
+  record.depth = plp_session_depth(t, t->depth);
 
   if (t->record_count == t->record_capacity)
   {
